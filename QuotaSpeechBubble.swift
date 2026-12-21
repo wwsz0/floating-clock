@@ -110,15 +110,13 @@ final class QuotaSpeechBubbleView: NSView {
         amountField.frame = NSRect(x: right - 88, y: body.minY + 17, width: 88, height: 23)
         addSubview(amountField)
         let change: String
-        if alert.usedPoints > 0 {
+        if alert.pinned || alert.usedPoints > 0 {
             change = String(format: "↓ %.1f 个百分点", alert.usedPoints)
             deltaField.toolTip = "自上次展开额度以来累计使用 " + change.dropFirst(2)
         } else if alert.recovered {
             change = "额度已恢复"
         } else if alert.exhausted {
             change = "等待额度恢复"
-        } else if alert.pinned {
-            change = "固定显示"
         } else { change = "额度变化" }
         deltaField.stringValue = change
         deltaField.font = NSFont.systemFont(ofSize: 10, weight: .medium)

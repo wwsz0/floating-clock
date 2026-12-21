@@ -622,6 +622,7 @@ private func runPinnedQuotaUITests(_ controller: ClockController) {
     let presenter = controller.alertPresenter
     precondition(presenter.alertCount == 1 && presenter.visibleAlerts[localKey]?.pinned == true)
     precondition(presenter.visibleAlerts[localKey]?.remainingPercent == 100)
+    precondition(presenter.firstBubble!.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "↓ 0.0 个百分点" })
     deliver(local, 99)
     precondition(presenter.visibleAlerts[localKey]?.usedPoints == 1)
 
@@ -635,6 +636,13 @@ private func runPinnedQuotaUITests(_ controller: ClockController) {
     precondition(presenter.alertCount == 2 && presenter.visibleAlerts[localKey]?.usedPoints == 4)
     controller.toggleQuota()
     precondition(presenter.alertCount == 2 && presenter.visibleAlerts[localKey]?.usedPoints == 0)
+    let zeroBubble = presenter.firstBubble!
+    let zeroDelta = zeroBubble.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "↓ 0.0 个百分点" }!
+    precondition(zeroDelta.attributedStringValue.size().width + 4 <= zeroDelta.frame.width)
+    if let representation = zeroBubble.bitmapImageRepForCachingDisplay(in: zeroBubble.bounds) {
+        zeroBubble.cacheDisplay(in: zeroBubble.bounds, to: representation)
+        try! representation.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/private/tmp/floating-clock-pinned-preview.png"))
+    }
 
     local.failed = true
     controller.quota.onChange?()
@@ -644,10 +652,7 @@ private func runPinnedQuotaUITests(_ controller: ClockController) {
     deliver(local, 91)
     let pinnedBubble = presenter.firstBubble!
     precondition(!pinnedBubble.alert.stale && pinnedBubble.alert.usedPoints == 5)
-    if let representation = pinnedBubble.bitmapImageRepForCachingDisplay(in: pinnedBubble.bounds) {
-        pinnedBubble.cacheDisplay(in: pinnedBubble.bounds, to: representation)
-        try! representation.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/private/tmp/floating-clock-pinned-preview.png"))
-    }
+    precondition(pinnedBubble.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "↓ 5.0 个百分点" })
     let close = pinnedBubble.closeButton
     precondition(presenter.canClose && NSApp.sendAction(close.action!, to: close.target, from: close))
     precondition(option(localTitle).state == .off && option(remoteTitle).state == .on)
@@ -670,5 +675,5 @@ private func runPinnedQuotaUITests(_ controller: ClockController) {
     precondition(controller.defaults.stringArray(forKey: "pinnedQuotaBubbleKeys") == [remoteKey])
     choose("关闭全部外显气泡")
     precondition(!presenter.isVisible && option(remoteTitle).state == .off)
-    print("PASS: menu-selected pinned quota bubbles coexist, update without duplicates, survive disclosure and mute, show stale data, and unpin on close")
+    print("PASS: pinned bubbles show zero and nonzero cumulative use, update without duplicates, survive disclosure and mute, show stale data, and unpin on close")
 }
