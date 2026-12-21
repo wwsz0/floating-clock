@@ -1,5 +1,34 @@
 import AppKit
 
+func runClaudeAgentQuotaTests() {
+    let payload = """
+    {"updated_at":"2030-04-01T01:00:00Z","accounts":[{"label":"独享账号","status":"ok","windows":[
+      {"label":"5H","remaining_percent":78.5,"window_seconds":18000,"reset_at":"2030-04-01T02:45:00Z"},
+      {"label":"7D","remaining_percent":60,"window_seconds":604800,"reset_at":"2030-04-05T11:00:00Z"},
+      {"label":"Fable","remaining_percent":null,"window_seconds":604800,"reset_at":null}
+    ]}]}
+    """
+    let response = try! JSONDecoder().decode(QuotaResponse.self, from: Data(payload.utf8))
+    let source = QuotaSource(path: "claude-agent", title: "Claude Agent", updateVerb: "读取")
+    source.response = response
+    let lines = source.lines
+    precondition(lines.first?.detail.hasPrefix("读取 ") == true)
+    precondition(lines.first { $0.title == "5H" }?.remaining == 78.5)
+    precondition(lines.first { $0.title == "7D" }?.detail == "重置 " + shortTime("2030-04-05T11:00:00Z", date: true))
+    precondition(lines.contains { $0.title == "Fable" && $0.remaining == nil && $0.detail == "暂未上报" })
+    let full = payload.replacingOccurrences(of: "\"remaining_percent\":null", with: "\"remaining_percent\":100")
+    source.response = try! JSONDecoder().decode(QuotaResponse.self, from: Data(full.utf8))
+    precondition(source.lines.contains { $0.title == "Fable" && $0.remaining == 100 && $0.detail == "未提供重置时间" })
+    let exhausted = payload.replacingOccurrences(of: "\"remaining_percent\":null", with: "\"remaining_percent\":0")
+    source.response = try! JSONDecoder().decode(QuotaResponse.self, from: Data(exhausted.utf8))
+    precondition(source.lines.contains { $0.title == "Fable" && $0.remaining == 0 && $0.detail == "未提供重置时间" })
+    source.failed = true
+    source.statusMessage = "请重新连接"
+    precondition(source.lines.contains { $0.title == "请重新连接" && $0.warning })
+    precondition(source.lines.contains { $0.title.hasPrefix("以下为上次数据 · 读取 ") })
+    print("PASS: Claude Agent quota rows, full, unknown and exhausted Fable, reset times and cached status")
+}
+
 func runQuotaFreshnessTests() {
     let initial = Date(timeIntervalSince1970: 1_800_000_000)
     let timestamp = ISO8601DateFormatter().string(from: initial)
@@ -58,7 +87,7 @@ func runQuotaBubbleUpdateTests() {
     }
     precondition(sample(80).isEmpty)
     let first = sample(76)
-    precondition(first.count == 1 && first[0].previousRemaining == 80)
+    precondition(first.count == 1 && first[0].usedPoints == 4)
     precondition(first[0].resetAt == "2031-01-01T00:00:00Z")
     precondition(first[0].resetText == "重置 " + shortTime("2031-01-01T00:00:00Z", date: true))
     var missingReset = first[0]
@@ -70,7 +99,7 @@ func runQuotaBubbleUpdateTests() {
     precondition(missingReset.resetText == "重置 " + shortTime(missingReset.resetAt!, date: true))
     precondition(sample(75.6).isEmpty)
     let onePoint = sample(75)
-    precondition(onePoint.count == 1 && onePoint[0].key == first[0].key && onePoint[0].previousRemaining == 80)
+    precondition(onePoint.count == 1 && onePoint[0].key == first[0].key && onePoint[0].usedPoints == 5)
     precondition(sample(74).first?.remainingPercent == 74)
     precondition(sample(72.4).count == 1)
     precondition(sample(72).isEmpty)
@@ -90,7 +119,7 @@ func runQuotaBubbleUpdateTests() {
     let twenty = sample(80, account: "Twenty-point", group: "Claude and GPT models")
     precondition(twenty.count == 1)
     let twentyUpdate = sample(79, account: "Twenty-point", group: "Claude and GPT models")
-    precondition(twentyUpdate.count == 1 && twentyUpdate[0].previousRemaining == 100)
+    precondition(twentyUpdate.count == 1 && twentyUpdate[0].usedPoints == 21)
     precondition(sample(78.5, account: "Twenty-point", group: "Claude and GPT models").isEmpty)
     precondition(sample(78, account: "Twenty-point", group: "Claude and GPT models").count == 1)
     visible.removeValue(forKey: twenty[0].key)
@@ -103,12 +132,12 @@ func runQuotaBubbleUpdateTests() {
     let traffic = sample(76, account: "Traffic proxy", seconds: 2592000, provider: "decodo")
     let trafficUpdate = sample(75, account: "Traffic proxy", seconds: 2592000, provider: "decodo")
     precondition(trafficUpdate.count == 1 && trafficUpdate[0].key == traffic[0].key)
-    precondition(trafficUpdate[0].previousRemaining == 80 && trafficUpdate[0].title.contains("25.0 GB"))
+    precondition(trafficUpdate[0].usedPoints == 5 && trafficUpdate[0].title.contains("25.0 GB"))
     precondition(sample(0, account: "Recovery quota", seconds: 18000).first?.exhausted == true)
     precondition(sample(100, account: "Recovery quota", seconds: 18000).first?.recovered == true)
     precondition(sample(99.4, account: "Recovery quota", seconds: 18000).isEmpty)
     let recoveryUpdate = sample(99, account: "Recovery quota", seconds: 18000)
-    precondition(recoveryUpdate.count == 1 && recoveryUpdate[0].recovered && recoveryUpdate[0].previousRemaining == 0)
+    precondition(recoveryUpdate.count == 1 && recoveryUpdate[0].recovered && recoveryUpdate[0].usedPoints == 1)
     let shiftedReset = sample(98, account: "Recovery quota", seconds: 18000, reset: "2032-01-01T00:00:00Z")
     precondition(shiftedReset.count == 1 && shiftedReset[0].recovered && shiftedReset[0].remainingPercent == 98)
     precondition(shiftedReset[0].resetAt == "2032-01-01T00:00:00Z")
@@ -116,7 +145,7 @@ func runQuotaBubbleUpdateTests() {
     precondition(sample(80, account: "Reset-only quota").isEmpty)
     precondition(sample(76, account: "Reset-only quota").count == 1)
     let resetOnly = sample(75.6, account: "Reset-only quota", reset: "2032-01-01T00:00:00Z")
-    precondition(resetOnly.count == 1 && resetOnly[0].remainingPercent == 76 && resetOnly[0].previousRemaining == 80)
+    precondition(resetOnly.count == 1 && resetOnly[0].remainingPercent == 76 && resetOnly[0].usedPoints == 4)
     precondition(resetOnly[0].resetAt == "2032-01-01T00:00:00Z")
     precondition(sample(75.3, account: "Reset-only quota", reset: "2032-01-01T00:00:00Z").isEmpty)
     precondition(sample(75, account: "Reset-only quota", reset: "2032-01-01T00:00:00Z").first?.remainingPercent == 75)
@@ -153,7 +182,7 @@ func runQuotaAlertTests() {
     precondition(consume(snapshot(48)).count == 1)
     let exhausted = consume(snapshot(0))
     precondition(exhausted.count == 1 && exhausted[0].exhausted)
-    precondition(exhausted[0].previousRemaining == 99 && exhausted[0].remainingPercent == 0)
+    precondition(exhausted[0].usedPoints == 99 && exhausted[0].remainingPercent == 0)
     precondition(consume(snapshot(0)).isEmpty)
     precondition(consume(snapshot(100, reset: "2030-01-08T00:00:00Z")).isEmpty)
     precondition(consume(snapshot(96, reset: "2030-01-08T00:00:00Z")).count == 1)
@@ -255,17 +284,33 @@ func runQuotaAlertTests() {
     let closeSnapshot = snapshot(80, account: "Baseline account")
     precondition(consume(closeSnapshot, notify: false).isEmpty)
     baselineSource.response = closeSnapshot
-    tracker.captureDisplayBaselines([baselineSource])
+    tracker.startUsageSession([baselineSource])
     let firstDrop = consume(snapshot(76, account: "Baseline account"))
-    precondition(firstDrop.count == 1 && firstDrop[0].previousRemaining == 80)
+    precondition(firstDrop.count == 1 && firstDrop[0].usedPoints == 4)
     let secondDrop = consume(snapshot(72, account: "Baseline account"))
-    precondition(secondDrop.count == 1 && secondDrop[0].previousRemaining == 80)
+    precondition(secondDrop.count == 1 && secondDrop[0].usedPoints == 8)
     let expandedSnapshot = snapshot(68, account: "Baseline account")
     precondition(consume(expandedSnapshot, notify: false).isEmpty)
     baselineSource.response = expandedSnapshot
-    tracker.captureDisplayBaselines([baselineSource])
-    precondition(consume(snapshot(64, account: "Baseline account")).first?.previousRemaining == 68)
-    precondition(consume(snapshot(60, account: "Baseline account"), using: QuotaAlertTracker(defaults: defaults)).first?.previousRemaining == 68)
+    tracker.startUsageSession([baselineSource])
+    precondition(consume(snapshot(64, account: "Baseline account")).first?.usedPoints == 4)
+    precondition(consume(snapshot(60, account: "Baseline account"), using: QuotaAlertTracker(defaults: defaults)).first?.usedPoints == 8)
+    let jitterAccount = "Codex reset jitter"
+    let initialReset = "2030-01-01T23:59:59.000Z"
+    let shiftedReset = "2030-01-02T00:00:00.000Z"
+    let jitterBaseline = snapshot(64, reset: initialReset, account: jitterAccount)
+    precondition(consume(jitterBaseline, notify: false).isEmpty)
+    baselineSource.response = jitterBaseline
+    tracker.startUsageSession([baselineSource])
+    let jitterAlert = consume(snapshot(60, reset: shiftedReset, account: jitterAccount))
+    precondition(jitterAlert.count == 1 && jitterAlert[0].usedPoints == 4 && jitterAlert[0].remainingPercent == 60)
+    precondition(jitterAlert[0].resetAt == shiftedReset)
+    precondition(consume(snapshot(60, reset: initialReset, account: jitterAccount)).isEmpty)
+    precondition(consume(snapshot(56, reset: "2030-01-01T23:59:54.000Z", account: jitterAccount)).first?.remainingPercent == 56)
+    let nextCycle = "2030-01-09T00:00:00.000Z"
+    precondition(consume(snapshot(52, reset: nextCycle, account: jitterAccount)).isEmpty)
+    precondition(consume(snapshot(48, reset: nextCycle, account: jitterAccount)).first?.remainingPercent == 48)
+    print("PASS: 64% to 60% crossing with one-second reset jitter, no duplicate alert, five-second tolerance, and new-cycle baseline")
     let visible = NSRect(x: -1200, y: 20, width: 1200, height: 780)
     let nearTopRight = QuotaBubbleLayout(anchor: NSRect(x: -330, y: 620, width: 320, height: 170), visible: visible, left: false, count: 1)
     precondition(nearTopRight.tailSide == .right && nearTopRight.frame.maxX <= -330)
@@ -280,7 +325,66 @@ func runQuotaAlertTests() {
         }
     }
     runQuotaBubbleUpdateTests()
-    print("PASS: 5h exhaustion/repair, per-quota deduplication, cumulative collapse baseline, baseline persistence and weekly policies")
+    runQuotaUsageSessionTests()
+    print("PASS: 5h exhaustion/repair, per-quota deduplication, session baseline persistence and weekly policies")
+}
+
+private func runQuotaUsageSessionTests() {
+    let suite = "local.floatingclock.usage-session-test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var tracker = QuotaAlertTracker(defaults: defaults)
+    var visible: [String: QuotaAlert] = [:]
+    let source = QuotaSource(path: "local", title: "本机")
+    let firstReset = "2030-01-02T00:00:00Z"
+    let secondReset = "2030-01-09T00:00:00Z"
+    let thirdReset = "2030-01-16T00:00:00Z"
+    func deliver(_ remaining: Double, at date: String, reset: String?, status: String = "ok", notify: Bool = true, account: String = "Multi-cycle test") -> QuotaAlert? {
+        let window = QuotaWindow(group: nil, label: "7D", remaining_percent: remaining, reset_at: reset, window_seconds: 604800)
+        let entry = QuotaAccount(label: account, status: status, message: nil, windows: [window])
+        let response = QuotaResponse(updated_at: date, accounts: [entry])
+        source.response = response
+        let alert = tracker.consume(response, source: source.path, title: source.title, notify: notify, visibleAlerts: visible).first
+        if let alert = alert { visible[alert.key] = alert }
+        return alert
+    }
+
+    let openedAt = quotaTimestamp("2030-01-01T12:00:00Z")!
+    precondition(deliver(80, at: "2030-01-01T11:59:59Z", reset: firstReset) == nil)
+    tracker.startUsageSession([source], at: openedAt)
+    precondition(tracker.sessionStartedAt == openedAt)
+    precondition(deliver(76, at: "2030-01-01T12:01:00Z", reset: firstReset, notify: false) == nil)
+    let beforeReset = deliver(20, at: "2030-01-01T23:59:00Z", reset: firstReset)
+    precondition(beforeReset?.usedPoints == 60)
+    let afterReset = deliver(95, at: "2030-01-02T00:01:00Z", reset: secondReset)
+    precondition(afterReset?.key == beforeReset?.key && afterReset?.remainingPercent == 95 && afterReset?.usedPoints == 65)
+    precondition(deliver(95, at: "2030-01-02T00:01:00Z", reset: secondReset) == nil)
+    precondition(deliver(0, at: "2030-01-02T00:02:00Z", reset: secondReset, status: "stale") == nil)
+    precondition(deliver(94.4, at: "2030-01-02T00:03:00Z", reset: secondReset) == nil)
+    precondition(deliver(94, at: "2030-01-02T00:04:00Z", reset: secondReset)?.usedPoints == 66)
+    precondition(deliver(96, at: "2030-01-02T00:05:00Z", reset: secondReset) == nil)
+    precondition(deliver(94, at: "2030-01-02T00:06:00Z", reset: secondReset) == nil)
+    visible.removeAll()
+    tracker = QuotaAlertTracker(defaults: defaults)
+    precondition(tracker.sessionStartedAt == openedAt)
+    let overOneCycle = deliver(40, at: "2030-01-03T00:00:00Z", reset: secondReset)
+    precondition(overOneCycle?.usedPoints == 120 && overOneCycle?.remainingPercent == 40)
+    let secondRefill = deliver(100, at: "2030-01-09T00:01:00Z", reset: thirdReset)
+    precondition(secondRefill?.usedPoints == 120 && secondRefill?.remainingPercent == 100)
+    let openedAgain = quotaTimestamp("2030-01-09T00:02:00Z")!
+    tracker.startUsageSession([source], at: openedAgain)
+    visible.removeAll()
+    precondition(tracker.sessionStartedAt == openedAgain)
+    precondition(deliver(96, at: "2030-01-09T00:03:00Z", reset: thirdReset)?.usedPoints == 4)
+
+    let timingUnknown = "Unknown reset"
+    precondition(deliver(84, at: "2030-01-09T00:03:00Z", reset: nil, account: timingUnknown) == nil)
+    precondition(deliver(20, at: "2030-01-09T00:04:00Z", reset: nil, account: timingUnknown)?.usedPoints == 64)
+    precondition(deliver(90, at: "2030-01-09T00:05:00Z", reset: nil, account: timingUnknown)?.usedPoints == 64)
+    precondition(deliver(50, at: "2030-01-09T00:06:00Z", reset: nil, account: timingUnknown)?.usedPoints == 104)
+    precondition(quotaElapsedText(-1) == "00:00:00" && quotaElapsedText(3723) == "01:02:03")
+    precondition(quotaElapsedText(90060) == "1天 01:01")
+    print("PASS: shared elapsed origin, sampled use across refill and reset above 100 points, stale/duplicate filtering and restart persistence")
 }
 
 func runQuotaAlertUITests(_ controller: ClockController) {
@@ -293,7 +397,7 @@ func runQuotaAlertUITests(_ controller: ClockController) {
     }
     controller.testAlert()
     precondition(controller.alertPresenter.alertCount == 1)
-    let newer = QuotaAlert(key: "test", title: "同一额度", detail: "", exhausted: false, previousRemaining: 80, remainingPercent: 76, resetAt: "2031-01-01T00:00:00Z")
+    let newer = QuotaAlert(key: "test", title: "同一额度", detail: "", exhausted: false, usedPoints: 4, remainingPercent: 76, resetAt: "2031-01-01T00:00:00Z")
     for side in [QuotaTailSide.bottom, .top, .left, .right, .none] {
         let bubble = QuotaSpeechBubbleView(frame: NSRect(x: 0, y: 0, width: 244, height: QuotaBubbleLayout.bubbleHeight), alert: newer, side: side, tailOffset: 40)
         let fields = bubble.subviews.compactMap { $0 as? NSTextField }
@@ -308,7 +412,7 @@ func runQuotaAlertUITests(_ controller: ClockController) {
     }
     controller.alertPresenter.show([newer], anchor: controller.panel.frame, screen: controller.panel.screen, left: controller.alertsOnLeft)
     precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.remainingPercent == 76)
-    let otherQuota = QuotaAlert(key: "independent-quota", title: "另一额度", detail: "", exhausted: false, previousRemaining: 60, remainingPercent: 56, resetAt: "2031-01-02T00:00:00Z")
+    let otherQuota = QuotaAlert(key: "independent-quota", title: "另一额度", detail: "", exhausted: false, usedPoints: 120, remainingPercent: 56, resetAt: "2031-01-02T00:00:00Z")
     controller.alertPresenter.show([otherQuota], anchor: controller.panel.frame, screen: controller.panel.screen, left: controller.alertsOnLeft)
     precondition(controller.alertPresenter.alertCount == 2)
     RunLoop.main.run(until: Date().addingTimeInterval(8.2))
@@ -324,6 +428,8 @@ func runQuotaAlertUITests(_ controller: ClockController) {
     precondition(abs(controller.alertPresenter.firstBubble!.backgroundOpacity - 0.15) < 0.0001)
     precondition(controller.alertPresenter.displayedFrame == frameBeforeAppearanceChange)
     if let bubble = controller.alertPresenter.firstBubble, let representation = bubble.bitmapImageRepForCachingDisplay(in: bubble.bounds) {
+        let delta = bubble.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "↓ 120.0 个百分点" }!
+        precondition(delta.attributedStringValue.size().width + 4 <= delta.frame.width)
         bubble.cacheDisplay(in: bubble.bounds, to: representation)
         try! representation.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/private/tmp/floating-clock-speech-preview.png"))
     }
@@ -370,13 +476,14 @@ func runQuotaAlertUITests(_ controller: ClockController) {
     precondition(controller.alertPresenter.alertCount == 25)
     controller.alertPresenter.dismiss()
     precondition(!controller.alertPresenter.isVisible)
-    let recovered = QuotaAlert(key: "recovery-test", title: "测试账户 · 5 小时额度", detail: "", exhausted: false, previousRemaining: 0, remainingPercent: 100, recovered: true, resetAt: "2031-01-01T00:00:00Z")
+    let recovered = QuotaAlert(key: "recovery-test", title: "测试账户 · 5 小时额度", detail: "", exhausted: false, usedPoints: 105, remainingPercent: 100, recovered: true, resetAt: "2031-01-01T00:00:00Z")
     controller.alertPresenter.show([recovered], anchor: controller.panel.frame, screen: controller.panel.screen, left: controller.alertsOnLeft)
     let recoveryFields = controller.alertPresenter.firstBubble!.subviews.compactMap { $0 as? NSTextField }
-    precondition(recoveryFields.contains { $0.stringValue == "额度已恢复" })
+    precondition(recoveryFields.contains { $0.stringValue.hasPrefix("已恢复 · ") })
+    precondition(recoveryFields.contains { $0.stringValue == "↓ 105.0 个百分点" })
     precondition(recoveryFields.contains { $0.stringValue.contains("100%") })
     precondition(recoveryFields.contains { $0.stringValue == recovered.resetText })
-    let exhaustedAgain = QuotaAlert(key: "recovery-test", title: "测试账户 · 5 小时额度", detail: "", exhausted: true, previousRemaining: 5, remainingPercent: 0, resetAt: "2031-01-02T00:00:00Z")
+    let exhaustedAgain = QuotaAlert(key: "recovery-test", title: "测试账户 · 5 小时额度", detail: "", exhausted: true, usedPoints: 5, remainingPercent: 0, resetAt: "2031-01-02T00:00:00Z")
     controller.alertPresenter.show([exhaustedAgain], anchor: controller.panel.frame, screen: controller.panel.screen, left: controller.alertsOnLeft)
     precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.exhausted)
     let exhaustedFields = controller.alertPresenter.firstBubble!.subviews.compactMap { $0 as? NSTextField }
@@ -392,10 +499,15 @@ func runQuotaAlertUITests(_ controller: ClockController) {
         controller.quota.onSnapshot?(source, snapshot)
     }
     controller.disclosureButton.performClick(nil)
+    let cumulativeStartedAt = controller.alertTracker.sessionStartedAt
+    precondition(controller.quotaElapsedLabel.stringValue == "00:00:00")
     deliverCumulative(80)
     controller.disclosureButton.performClick(nil)
+    precondition(controller.alertTracker.sessionStartedAt == cumulativeStartedAt)
+    controller.updateQuotaElapsed(now: cumulativeStartedAt.addingTimeInterval(3723))
+    precondition(controller.quotaElapsedLabel.stringValue == "01:02:03")
     deliverCumulative(76)
-    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.previousRemaining == 80)
+    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.usedPoints == 4)
     deliverCumulative(75.6)
     precondition(controller.alertPresenter.firstBubble!.alert.remainingPercent == 76)
     deliverCumulative(75.6, reset: "2031-01-02T00:00:00Z")
@@ -403,21 +515,21 @@ func runQuotaAlertUITests(_ controller: ClockController) {
     precondition(changedReset.alert.remainingPercent == 76 && changedReset.alert.resetAt == "2031-01-02T00:00:00Z")
     precondition(changedReset.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == changedReset.alert.resetText })
     deliverCumulative(75)
-    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.previousRemaining == 80 && controller.alertPresenter.firstBubble!.alert.remainingPercent == 75)
+    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.usedPoints == 5 && controller.alertPresenter.firstBubble!.alert.remainingPercent == 75)
     deliverCumulative(74)
     precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.remainingPercent == 74)
     deliverCumulative(72)
-    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.previousRemaining == 80)
+    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.usedPoints == 8)
     let cumulativeFields = controller.alertPresenter.firstBubble!.subviews.compactMap { $0 as? NSTextField }
     precondition(cumulativeFields.contains { $0.stringValue == "↓ 8.0 个百分点" })
     controller.disclosureButton.performClick(nil)
-    precondition(!controller.alertPresenter.isVisible)
+    precondition(!controller.alertPresenter.isVisible && controller.alertTracker.sessionStartedAt > cumulativeStartedAt)
     deliverCumulative(68)
     controller.disclosureButton.performClick(nil)
     deliverCumulative(64)
-    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.previousRemaining == 68)
+    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.usedPoints == 8)
     deliverCumulative(63)
-    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.previousRemaining == 68 && controller.alertPresenter.firstBubble!.alert.remainingPercent == 63)
+    precondition(controller.alertPresenter.alertCount == 1 && controller.alertPresenter.firstBubble!.alert.usedPoints == 9 && controller.alertPresenter.firstBubble!.alert.remainingPercent == 63)
     controller.alertPresenter.dismiss(at: 0)
     deliverCumulative(62)
     precondition(!controller.alertPresenter.isVisible && controller.alertPresenter.visibleAlerts.isEmpty)
@@ -426,4 +538,137 @@ func runQuotaAlertUITests(_ controller: ClockController) {
     controller.disclosureButton.performClick(nil)
     precondition(!controller.alertPresenter.isVisible)
     print("PASS: compact reset-time layout, live reset updates, one-point replacement, cumulative decrease and 5h status rendering")
+
+    let claudeAgent = controller.quota.claudeAgent
+    let weeklyReset = "2031-02-07T00:00:00Z"
+    var claudeSequence = 0
+    func deliverClaudeAgent(fiveHour: Double, weekly: Double, fable: Double, fableReset: String? = nil, status: String = "ok") {
+        claudeSequence += 1
+        let date = Date(timeIntervalSince1970: 1_920_000_000 + Double(claudeSequence))
+        let windows = [
+            QuotaWindow(group: nil, label: "5H", remaining_percent: fiveHour, reset_at: "2031-02-01T05:00:00Z", window_seconds: 18000),
+            QuotaWindow(group: nil, label: "7D", remaining_percent: weekly, reset_at: weeklyReset, window_seconds: 604800),
+            QuotaWindow(group: nil, label: "Fable", remaining_percent: fable, reset_at: fableReset, window_seconds: 604800)
+        ]
+        let account = QuotaAccount(label: "独享账号", status: status, message: nil, windows: windows)
+        claudeAgent.acceptSnapshot(QuotaResponse(updated_at: ISO8601DateFormatter().string(from: date), accounts: [account]))
+    }
+    func claudeAlert(_ label: String) -> QuotaAlert? {
+        controller.alertPresenter.visibleAlerts.values.first { $0.title == "Claude Agent · 独享账号 · \(label)" }
+    }
+    precondition(controller.showQuota)
+    deliverClaudeAgent(fiveHour: 75, weekly: 100, fable: 100)
+    deliverClaudeAgent(fiveHour: 27, weekly: 84, fable: 100)
+    precondition(!controller.alertPresenter.isVisible)
+    controller.disclosureButton.performClick(nil)
+    deliverClaudeAgent(fiveHour: 0, weekly: 0, fable: 0, status: "stale")
+    deliverClaudeAgent(fiveHour: 3, weekly: 83, fable: 97)
+    precondition(!controller.alertPresenter.isVisible)
+    deliverClaudeAgent(fiveHour: 3, weekly: 80, fable: 96, fableReset: weeklyReset)
+    precondition(controller.alertPresenter.alertCount == 2)
+    precondition(claudeAlert("7D")?.usedPoints == 20 && claudeAlert("7D")?.remainingPercent == 80)
+    precondition(claudeAlert("Fable")?.usedPoints == 4 && claudeAlert("Fable")?.remainingPercent == 96)
+    precondition(claudeAlert("Fable")?.resetAt == weeklyReset)
+    deliverClaudeAgent(fiveHour: 0, weekly: 79, fable: 95, fableReset: weeklyReset)
+    precondition(controller.alertPresenter.alertCount == 3 && claudeAlert("5H")?.exhausted == true)
+    precondition(claudeAlert("7D")?.usedPoints == 21 && claudeAlert("7D")?.remainingPercent == 79)
+    precondition(claudeAlert("Fable")?.usedPoints == 5 && claudeAlert("Fable")?.remainingPercent == 95)
+    deliverClaudeAgent(fiveHour: 100, weekly: 79, fable: 95, fableReset: weeklyReset)
+    precondition(controller.alertPresenter.alertCount == 3 && claudeAlert("5H")?.recovered == true)
+    precondition(claudeAlert("5H")?.usedPoints == 75)
+    controller.disclosureButton.performClick(nil)
+    precondition(!controller.alertPresenter.isVisible)
+    print("PASS: Claude Agent snapshot delivery, 4-point weekly thresholds, first Fable reset, 1-point replacement, 5H recovery and collapsed-only alerts")
+    runPinnedQuotaUITests(controller)
+}
+
+private func runPinnedQuotaUITests(_ controller: ClockController) {
+    let local = controller.quota.sources[0]
+    let remote = controller.quota.sources[1]
+    let localTitle = "本机 · 示例账号 · 周额度"
+    let remoteTitle = "远端 · 示例账号 · 周额度"
+    let reset = "2032-01-08T00:00:00Z"
+    var sequence = 0
+
+    func deliver(_ source: QuotaSource, _ remaining: Double?) {
+        sequence += 1
+        let updated = String(format: "2032-01-01T00:00:%02dZ", sequence)
+        let window = QuotaWindow(group: nil, label: "周额度", remaining_percent: remaining, reset_at: reset)
+        let account = QuotaAccount(label: "示例账号", status: "ok", message: nil, windows: [window])
+        let snapshot = QuotaResponse(updated_at: updated, accounts: [account])
+        source.failed = false
+        source.response = snapshot
+        controller.quota.onSnapshot?(source, snapshot)
+        controller.quota.onChange?()
+    }
+
+    func option(_ title: String) -> NSMenuItem {
+        controller.makeMenu().item(withTitle: "外显额度气泡")!.submenu!.item(withTitle: title)!
+    }
+
+    func choose(_ title: String) {
+        let entry = option(title)
+        precondition(NSApp.sendAction(entry.action!, to: entry.target, from: entry))
+    }
+
+    precondition(controller.showQuota)
+    deliver(local, 100)
+    deliver(remote, nil)
+    let localKey = option(localTitle).representedObject as! String
+    let remoteKey = option(remoteTitle).representedObject as! String
+    precondition(localKey != remoteKey && option(localTitle).state == .off)
+    choose(localTitle)
+    precondition(option(localTitle).state == .on && option(remoteTitle).state == .off)
+    let presenter = controller.alertPresenter
+    precondition(presenter.alertCount == 1 && presenter.visibleAlerts[localKey]?.pinned == true)
+    precondition(presenter.visibleAlerts[localKey]?.remainingPercent == 100)
+    deliver(local, 99)
+    precondition(presenter.visibleAlerts[localKey]?.usedPoints == 1)
+
+    choose(remoteTitle)
+    precondition(presenter.alertCount == 2 && presenter.visibleAlerts[remoteKey]?.pinned == true)
+    precondition(presenter.visibleAlerts[remoteKey]?.remainingPercent == nil)
+    deliver(remote, 72)
+    precondition(presenter.visibleAlerts[remoteKey]?.remainingPercent == 72)
+    controller.toggleQuota()
+    deliver(local, 96)
+    precondition(presenter.alertCount == 2 && presenter.visibleAlerts[localKey]?.usedPoints == 4)
+    controller.toggleQuota()
+    precondition(presenter.alertCount == 2 && presenter.visibleAlerts[localKey]?.usedPoints == 0)
+
+    local.failed = true
+    controller.quota.onChange?()
+    let stale = presenter.firstBubble!
+    precondition(stale.alert.stale && stale.alert.remainingPercent == 96)
+    precondition(stale.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("旧数据 · ") })
+    deliver(local, 91)
+    let pinnedBubble = presenter.firstBubble!
+    precondition(!pinnedBubble.alert.stale && pinnedBubble.alert.usedPoints == 5)
+    if let representation = pinnedBubble.bitmapImageRepForCachingDisplay(in: pinnedBubble.bounds) {
+        pinnedBubble.cacheDisplay(in: pinnedBubble.bounds, to: representation)
+        try! representation.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/private/tmp/floating-clock-pinned-preview.png"))
+    }
+    let close = pinnedBubble.closeButton
+    precondition(presenter.canClose && NSApp.sendAction(close.action!, to: close.target, from: close))
+    precondition(option(localTitle).state == .off && option(remoteTitle).state == .on)
+    precondition(presenter.visibleAlerts.keys.sorted() == [remoteKey])
+
+    controller.toggleQuota()
+    deliver(local, 90)
+    precondition(presenter.visibleAlerts[localKey] == nil)
+    deliver(local, 88)
+    precondition(presenter.alertCount == 2 && presenter.visibleAlerts[localKey]?.pinned == false)
+    choose(localTitle)
+    precondition(presenter.alertCount == 2 && presenter.visibleAlerts[localKey]?.pinned == true)
+    choose(localTitle)
+    precondition(presenter.alertCount == 1 && presenter.visibleAlerts[localKey] == nil)
+    controller.toggleAlerts()
+    precondition(presenter.visibleAlerts[remoteKey]?.pinned == true)
+    presenter.dismiss()
+    controller.applySettings()
+    precondition(presenter.visibleAlerts[remoteKey]?.pinned == true)
+    precondition(controller.defaults.stringArray(forKey: "pinnedQuotaBubbleKeys") == [remoteKey])
+    choose("关闭全部外显气泡")
+    precondition(!presenter.isVisible && option(remoteTitle).state == .off)
+    print("PASS: menu-selected pinned quota bubbles coexist, update without duplicates, survive disclosure and mute, show stale data, and unpin on close")
 }

@@ -56,6 +56,10 @@ struct ClockPalette {
     var warn: NSColor { light ? NSColor(srgbRed: 1.0, green: 0.66, blue: 0.30, alpha: 1) : NSColor(srgbRed: 0.80, green: 0.40, blue: 0.0, alpha: 1) }
     var critical: NSColor { light ? NSColor(srgbRed: 1.0, green: 0.42, blue: 0.40, alpha: 1) : NSColor(srgbRed: 0.78, green: 0.16, blue: 0.14, alpha: 1) }
 
+    /// 内存压力“正常”的绿色，以及第二条曲线（上行／写入）的紫色。
+    var ok: NSColor { light ? NSColor(srgbRed: 0.42, green: 0.86, blue: 0.52, alpha: 1) : NSColor(srgbRed: 0.10, green: 0.54, blue: 0.24, alpha: 1) }
+    var accent2: NSColor { light ? NSColor(srgbRed: 0.72, green: 0.63, blue: 1.0, alpha: 1) : NSColor(srgbRed: 0.42, green: 0.30, blue: 0.80, alpha: 1) }
+
     func level(_ remaining: Double) -> NSColor { remaining <= 10 ? critical : remaining <= 25 ? warn : good }
 
     func halo(blur: CGFloat, alpha: CGFloat) -> NSShadow {

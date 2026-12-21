@@ -4,7 +4,7 @@ final class MonitorSettingsView: NSView {
     weak var controller: ClockController?
     private var metricButtons: [MonitorMetric: NSSwitch] = [:]
     let intervalPopup = NSPopUpButton()
-    let volumePopup = NSPopUpButton()
+    let capacityPopup = NSPopUpButton(frame: .zero, pullsDown: true)
     let interfacePopup = NSPopUpButton()
 
     init(controller: ClockController) {
@@ -24,7 +24,7 @@ final class MonitorSettingsView: NSView {
             metricButtons[metric] = button
             addSubview(button)
         }
-        for (popup, title, origin) in [(intervalPopup, "监控刷新", CGFloat(119)), (volumePopup, "显示磁盘", CGFloat(84)), (interfacePopup, "网络接口", CGFloat(49))] {
+        for (popup, title, origin) in [(intervalPopup, "监控刷新", CGFloat(119)), (capacityPopup, "显示盘容量", CGFloat(84)), (interfacePopup, "网络接口", CGFloat(49))] {
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 11)
             label.frame = NSRect(x: 20, y: origin + 3, width: 78, height: 20)
@@ -40,12 +40,14 @@ final class MonitorSettingsView: NSView {
             intervalPopup.lastItem?.tag = seconds
         }
         intervalPopup.action = #selector(changeInterval)
-        volumePopup.action = #selector(changeVolume)
         interfacePopup.action = #selector(changeInterface)
-        let hint = NSTextField(wrappingLabelWithString: "磁盘容量每 60 秒更新；额度仍每 2 分钟查询。关闭全部指标后停止系统采集。")
+        (capacityPopup.cell as? NSPopUpButtonCell)?.altersStateOfSelectedItem = false
+        capacityPopup.toolTip = "勾选要显示容量和实时读写的其他磁盘。"
+        NotificationCenter.default.addObserver(self, selector: #selector(capacityMenuWillOpen(_:)), name: NSPopUpButton.willPopUpNotification, object: capacityPopup)
+        let hint = NSTextField(wrappingLabelWithString: "勾选的磁盘同时显示容量与实时读写；系统盘固定显示。")
         hint.font = .systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
-        hint.frame = NSRect(x: 20, y: 0, width: 270, height: 35)
+        hint.frame = NSRect(x: 20, y: 0, width: 270, height: 30)
         addSubview(hint)
         refresh()
     }
@@ -57,16 +59,7 @@ final class MonitorSettingsView: NSView {
         let configuration = controller.monitorConfiguration
         for (metric, button) in metricButtons { button.state = configuration.enabled.contains(metric) ? .on : .off }
         intervalPopup.selectItem(withTag: Int(configuration.interval))
-        volumePopup.removeAllItems()
-        for volume in SystemSampler.volumes() {
-            volumePopup.addItem(withTitle: volume.title)
-            volumePopup.lastItem?.representedObject = volume.id
-        }
-        if !volumePopup.itemArray.contains(where: { $0.representedObject as? String == configuration.volumeID }) {
-            volumePopup.addItem(withTitle: "所选磁盘（未连接）")
-            volumePopup.lastItem?.representedObject = configuration.volumeID
-        }
-        if let item = volumePopup.itemArray.first(where: { $0.representedObject as? String == configuration.volumeID }) { volumePopup.select(item) }
+        refreshCapacityMenu(SystemSampler.volumes())
         interfacePopup.removeAllItems()
         interfacePopup.addItem(withTitle: "自动（物理接口）")
         interfacePopup.lastItem?.representedObject = ""
@@ -81,6 +74,46 @@ final class MonitorSettingsView: NSView {
         if let item = interfacePopup.itemArray.first(where: { $0.representedObject as? String == configuration.interface }) { interfacePopup.select(item) }
     }
 
+    func refreshCapacityMenu(_ volumes: [MonitorVolume]) {
+        guard let controller = controller else { return }
+        let selected = controller.monitorConfiguration.capacityVolumeIDs
+        let choices = volumes.filter(\.canSelectCapacity)
+        let count = choices.filter { selected.contains($0.capacityID) }.count
+        capacityPopup.removeAllItems()
+        capacityPopup.addItem(withTitle: count == 0 ? "仅系统盘" : "另显示 \(count) 个盘")
+        guard let menu = capacityPopup.menu else { return }
+        menu.autoenablesItems = false
+        let system = NSMenuItem(title: "系统盘（固定）", action: nil, keyEquivalent: "")
+        system.state = .on
+        system.isEnabled = false
+        menu.addItem(system)
+        for volume in choices {
+            let item = NSMenuItem(title: volume.title, action: #selector(toggleCapacityVolume(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = volume.capacityID
+            item.state = selected.contains(volume.capacityID) ? .on : .off
+            menu.addItem(item)
+        }
+        if choices.isEmpty {
+            let empty = NSMenuItem(title: "没有其他可选磁盘", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
+    }
+
+    @objc private func capacityMenuWillOpen(_ notification: Notification) {
+        refreshCapacityMenu(SystemSampler.volumes())
+    }
+
+    @objc private func toggleCapacityVolume(_ sender: NSMenuItem) {
+        guard let controller = controller, let identifier = sender.representedObject as? String else { return }
+        var selected = controller.monitorConfiguration.capacityVolumeIDs
+        if !selected.insert(identifier).inserted { selected.remove(identifier) }
+        controller.defaults.set(selected.sorted(), forKey: MonitorConfiguration.capacityVolumesKey)
+        refreshCapacityMenu(SystemSampler.volumes())
+        controller.applySettings()
+    }
+
     @objc private func changeMetric(_ sender: NSSwitch) {
         let metric = MonitorMetric.allCases[sender.tag]
         controller?.defaults.set(sender.state != .on, forKey: "monitorDisabled_" + metric.rawValue)
@@ -88,10 +121,6 @@ final class MonitorSettingsView: NSView {
     }
     @objc private func changeInterval() {
         controller?.defaults.set(intervalPopup.selectedTag(), forKey: "monitorInterval")
-        controller?.applySettings()
-    }
-    @objc private func changeVolume() {
-        controller?.defaults.set(volumePopup.selectedItem?.representedObject as? String, forKey: "monitorVolume")
         controller?.applySettings()
     }
     @objc private func changeInterface() {

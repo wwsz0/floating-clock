@@ -1,18 +1,32 @@
 import AppKit
 
-struct QuotaAlert {
+struct QuotaAlert: Equatable {
     let key: String
     let title: String
     let detail: String
     let exhausted: Bool
-    var previousRemaining: Double? = nil
+    var usedPoints: Double = 0
     var remainingPercent: Double? = nil
     var recovered = false
     var resetAt: String? = nil
+    var pinned = false
+    var stale = false
 
     var resetText: String {
         guard let resetAt = resetAt, quotaTimestamp(resetAt) != nil else { return "重置时间未知" }
         return "重置 " + shortTime(resetAt, date: true)
+    }
+}
+
+private struct IdentifiedQuotaWindow {
+    let key: String
+    let account: QuotaAccount
+    let window: QuotaWindow
+    let occurrence: Int
+
+    func title(source: String) -> String {
+        let label = [source, account.label, window.group, window.label].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return occurrence == 0 ? label : label + " · \(occurrence + 1)"
     }
 }
 
@@ -22,6 +36,24 @@ private struct QuotaAlertState: Codable {
     let updatedAt: Date
     let remaining: Double?
     let exhaustionHandled: Bool?
+}
+
+private struct QuotaSessionUsage: Codable {
+    var lowestRemaining: Double
+    var usedPoints: Double = 0
+
+    mutating func record(_ remaining: Double, cycleStart: Double?) {
+        if let cycleStart = cycleStart { lowestRemaining = cycleStart }
+        if remaining < lowestRemaining {
+            usedPoints += lowestRemaining - remaining
+            lowestRemaining = remaining
+        }
+    }
+}
+
+private struct QuotaUsageSession: Codable {
+    let startedAt: Date
+    var windows: [String: QuotaSessionUsage] = [:]
 }
 
 func quotaTimestamp(_ value: String) -> Date? {
@@ -34,6 +66,13 @@ func quotaTimestamp(_ value: String) -> Date? {
 
 enum QuotaAlertPolicy {
     static let refreshInterval: TimeInterval = 120
+    private static let resetJitterTolerance: TimeInterval = 5
+
+    static func sameResetCycle(_ previous: String?, _ current: String?) -> Bool {
+        if previous == current { return true }
+        guard let previous = previous.flatMap(quotaTimestamp), let current = current.flatMap(quotaTimestamp) else { return false }
+        return abs(current.timeIntervalSince(previous)) <= resetJitterTolerance
+    }
 
     static func isDecodo(_ account: QuotaAccount) -> Bool {
         let provider = account.provider?.lowercased() ?? ""
@@ -65,94 +104,129 @@ enum QuotaAlertPolicy {
         guard let encoded = try? JSONEncoder().encode(components) else { return nil }
         return String(decoding: encoded, as: UTF8.self)
     }
+
+    fileprivate static func windows(in response: QuotaResponse, source: String) -> [IdentifiedQuotaWindow] {
+        var occurrences: [String: Int] = [:]
+        var result: [IdentifiedQuotaWindow] = []
+        for account in response.accounts where account.status == "ok" || account.status == "stale" {
+            for window in account.windows ?? [] {
+                guard let identity = identity(source: source, account: account, window: window) else { continue }
+                let occurrence = occurrences[identity, default: 0]
+                occurrences[identity] = occurrence + 1
+                result.append(IdentifiedQuotaWindow(key: identity + ":\(occurrence)", account: account, window: window, occurrence: occurrence))
+            }
+        }
+        return result
+    }
 }
 
 final class QuotaAlertTracker {
+    private static let usageSessionKey = "quotaUsageSession"
     let defaults: UserDefaults
     private var states: [String: QuotaAlertState]
-    private var displayBaselines: [String: Double]
+    private var usageSession: QuotaUsageSession
+    var sessionStartedAt: Date { usageSession.startedAt }
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
-        displayBaselines = defaults.dictionary(forKey: "quotaAlertDisplayBaselines") as? [String: Double] ?? [:]
+        let savedSession = defaults.data(forKey: Self.usageSessionKey).flatMap {
+            try? JSONDecoder().decode(QuotaUsageSession.self, from: $0)
+        }
+        usageSession = savedSession ?? QuotaUsageSession(startedAt: Date())
         states = defaults.data(forKey: "quotaAlertStates").flatMap {
             try? JSONDecoder().decode([String: QuotaAlertState].self, from: $0)
         } ?? [:]
+        if savedSession == nil { saveUsageSession() }
     }
 
-    func captureDisplayBaselines(_ sources: [QuotaSource]) {
-        displayBaselines.removeAll()
+    private func saveUsageSession() {
+        if let encoded = try? JSONEncoder().encode(usageSession) {
+            defaults.set(encoded, forKey: Self.usageSessionKey)
+        }
+    }
+
+    func startUsageSession(_ sources: [QuotaSource], at date: Date = Date()) {
+        usageSession = QuotaUsageSession(startedAt: date)
         for source in sources {
-            guard let response = source.response else { continue }
-            var occurrences: [String: Int] = [:]
-            for account in response.accounts where account.status == "ok" {
-                for window in account.windows ?? [] where window.remaining_percent.isFinite {
-                    guard QuotaAlertPolicy.step(account: account, window: window) != nil || QuotaAlertPolicy.isFiveHour(window),
-                          let identity = QuotaAlertPolicy.identity(source: source.path, account: account, window: window) else { continue }
-                    let occurrence = occurrences[identity, default: 0]
-                    occurrences[identity] = occurrence + 1
-                    displayBaselines[identity + ":\(occurrence)"] = window.remaining
-                }
+            guard !source.failed, let response = source.response else { continue }
+            for entry in QuotaAlertPolicy.windows(in: response, source: source.path) where entry.account.status == "ok" {
+                guard let remaining = entry.window.remaining else { continue }
+                usageSession.windows[entry.key] = QuotaSessionUsage(lowestRemaining: remaining)
             }
         }
-        defaults.set(displayBaselines, forKey: "quotaAlertDisplayBaselines")
+        saveUsageSession()
+    }
+
+    func pinnableAlerts(_ sources: [QuotaSource]) -> [QuotaAlert] {
+        sources.flatMap { source -> [QuotaAlert] in
+            guard let response = source.response else { return [] }
+            return QuotaAlertPolicy.windows(in: response, source: source.path).map { entry in
+                let remaining = entry.window.remaining
+                let stale = source.failed || source.statusMessage != nil || entry.account.status == "stale" || entry.account.stale == true || (QuotaAlertPolicy.isDecodo(entry.account) && entry.account.isDataStale())
+                return QuotaAlert(key: entry.key, title: entry.title(source: source.title), detail: "", exhausted: remaining == 0, usedPoints: usageSession.windows[entry.key]?.usedPoints ?? 0, remainingPercent: remaining, resetAt: entry.window.reset_at, pinned: true, stale: stale)
+            }
+        }
     }
 
     func consume(_ response: QuotaResponse, source: String, title: String, notify: Bool, visibleAlerts: [String: QuotaAlert] = [:]) -> [QuotaAlert] {
         guard let updatedAt = quotaTimestamp(response.updated_at) else { return [] }
         var alerts: [QuotaAlert] = []
-        var occurrences: [String: Int] = [:]
-        for account in response.accounts where account.status == "ok" {
-            for window in account.windows ?? [] where window.remaining_percent.isFinite {
-                let step = QuotaAlertPolicy.step(account: account, window: window)
-                let fiveHour = QuotaAlertPolicy.isFiveHour(window)
-                guard step != nil || fiveHour else { continue }
-                guard let identity = QuotaAlertPolicy.identity(source: source, account: account, window: window) else { continue }
-                let occurrence = occurrences[identity, default: 0]
-                occurrences[identity] = occurrence + 1
-                let key = identity + ":\(occurrence)"
-                let previous = states[key]
-                let remaining = window.remaining
-                if displayBaselines[key] == nil {
-                    displayBaselines[key] = previous?.remaining ?? remaining
-                }
-                if let previous = previous, updatedAt <= previous.updatedAt {
-                    let repairLegacyExhaustion = fiveHour && remaining == 0 && previous.exhaustionHandled == nil && updatedAt == previous.updatedAt
-                    if !repairLegacyExhaustion { continue }
-                }
-                let recovered = fiveHour && remaining > 0 && previous.map { ($0.remaining ?? $0.lowestRemaining) == 0 } == true
-                let resetChanged = previous.map { $0.resetAt != window.reset_at } ?? false
-                let recoveredWithoutReset = previous.map {
-                    $0.resetAt == nil && window.reset_at == nil && remaining > $0.lowestRemaining
-                } ?? false
-                let baseline = previous == nil || resetChanged || recoveredWithoutReset || recovered
-                let lowest = baseline ? remaining : min(previous!.lowestRemaining, remaining)
-                states[key] = QuotaAlertState(lowestRemaining: lowest, resetAt: window.reset_at, updatedAt: updatedAt, remaining: remaining, exhaustionHandled: fiveHour ? remaining == 0 : nil)
-                let depleted = fiveHour ? remaining == 0 && previous?.exhaustionHandled != true : !baseline && remaining == 0 && (previous?.lowestRemaining ?? 0) > 0
-                var crossed = false
-                if !baseline, let step = step, let previous = previous {
-                    crossed = Int(ceil(remaining / step)) < Int(ceil(previous.lowestRemaining / step))
-                }
-                let visible = visibleAlerts[key]
-                let updateExisting = visible?.remainingPercent.map { $0 - remaining >= 1 - 0.000001 } == true
-                let changed = visible == nil ? crossed : updateExisting
-                let reset = window.reset_at.map { "重置 " + shortTime($0, date: true) } ?? "下次查询将继续更新额度"
-                if notify, let visible = visible, visible.resetAt != window.reset_at, !depleted && !changed && !recovered {
-                    alerts.append(QuotaAlert(key: key, title: visible.title, detail: reset, exhausted: visible.exhausted, previousRemaining: visible.previousRemaining, remainingPercent: visible.remainingPercent, recovered: visible.recovered, resetAt: window.reset_at))
-                    continue
-                }
-                guard notify && (depleted || changed || recovered) else { continue }
-                let label = [title, account.label, window.group, window.label].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                let updatingExisting = updateExisting && !depleted && !recovered
-                let comparison = updatingExisting ? visible?.previousRemaining : recovered ? previous?.remaining ?? previous?.lowestRemaining : displayBaselines[key]
-                let showsRecovery = recovered || (updatingExisting && visible?.recovered == true)
-                alerts.append(QuotaAlert(key: key, title: label, detail: reset, exhausted: depleted, previousRemaining: comparison, remainingPercent: remaining, recovered: showsRecovery, resetAt: window.reset_at))
+        for entry in QuotaAlertPolicy.windows(in: response, source: source) where entry.account.status == "ok" {
+            let window = entry.window
+            guard let remaining = window.remaining else { continue }
+            let step = QuotaAlertPolicy.step(account: entry.account, window: window)
+            let fiveHour = QuotaAlertPolicy.isFiveHour(window)
+            let key = entry.key
+            let previous = states[key]
+            if let previous = previous, updatedAt <= previous.updatedAt {
+                let repairLegacyExhaustion = fiveHour && remaining == 0 && previous.exhaustionHandled == nil && updatedAt == previous.updatedAt
+                if !repairLegacyExhaustion { continue }
             }
+            let recovered = fiveHour && remaining > 0 && previous.map { ($0.remaining ?? $0.lowestRemaining) == 0 } == true
+            let resetChanged = previous.map {
+                let learnedReset = source == "claude-agent" && $0.resetAt == nil && remaining <= $0.lowestRemaining
+                return !learnedReset && !QuotaAlertPolicy.sameResetCycle($0.resetAt, window.reset_at)
+            } ?? false
+            let recoveredWithoutReset = previous.map {
+                $0.resetAt == nil && window.reset_at == nil && remaining > $0.lowestRemaining
+            } ?? false
+            var completedReset: Date?
+            if resetChanged, let oldReset = previous?.resetAt.flatMap(quotaTimestamp),
+               let newReset = window.reset_at.flatMap(quotaTimestamp), oldReset <= updatedAt, updatedAt < newReset {
+                completedReset = oldReset
+            }
+            let refilled = recovered || recoveredWithoutReset || (previous.map {
+                resetChanged && remaining > ($0.remaining ?? $0.lowestRemaining)
+            } ?? false)
+            var usage = usageSession.windows[key] ?? QuotaSessionUsage(lowestRemaining: remaining)
+            let cycleStart = completedReset.map { $0 >= sessionStartedAt ? 100.0 : remaining } ?? (refilled ? remaining : nil)
+            if usageSession.windows[key] != nil { usage.record(remaining, cycleStart: cycleStart) }
+            usageSession.windows[key] = usage
+            let baseline = previous == nil || resetChanged || recoveredWithoutReset || recovered
+            let lowest = baseline ? remaining : min(previous!.lowestRemaining, remaining)
+            states[key] = QuotaAlertState(lowestRemaining: lowest, resetAt: window.reset_at, updatedAt: updatedAt, remaining: remaining, exhaustionHandled: fiveHour ? remaining == 0 : nil)
+            guard notify, step != nil || fiveHour else { continue }
+            let depleted = fiveHour ? remaining == 0 && previous?.exhaustionHandled != true : !baseline && remaining == 0 && (previous?.lowestRemaining ?? 0) > 0
+            var crossed = false
+            if !baseline, let step = step, let previous = previous {
+                crossed = Int(ceil(remaining / step)) < Int(ceil(previous.lowestRemaining / step))
+            }
+            let visible = visibleAlerts[key]
+            let updateExisting = visible.map { usage.usedPoints - $0.usedPoints >= 1 - 0.000001 || completedReset != nil || refilled } ?? false
+            let changed = visible == nil ? crossed : updateExisting
+            let reset = window.reset_at.map { "重置 " + shortTime($0, date: true) } ?? "下次查询将继续更新额度"
+            if let visible = visible, visible.resetAt != window.reset_at, !depleted && !changed && !recovered {
+                alerts.append(QuotaAlert(key: key, title: visible.title, detail: reset, exhausted: visible.exhausted, usedPoints: visible.usedPoints, remainingPercent: visible.remainingPercent, recovered: visible.recovered, resetAt: window.reset_at))
+                continue
+            }
+            guard depleted || changed || recovered else { continue }
+            let showsRecovery = recovered || (!depleted && visible?.recovered == true)
+            alerts.append(QuotaAlert(key: key, title: entry.title(source: title), detail: reset, exhausted: depleted, usedPoints: usage.usedPoints, remainingPercent: remaining, recovered: showsRecovery, resetAt: window.reset_at))
         }
         if let encoded = try? JSONEncoder().encode(states) {
             defaults.set(encoded, forKey: "quotaAlertStates")
         }
-        defaults.set(displayBaselines, forKey: "quotaAlertDisplayBaselines")
+        saveUsageSession()
         return alerts
     }
 }
@@ -170,6 +244,7 @@ final class QuotaAlertPresenter: NSObject {
     private var anchorFrame = NSRect.zero
     private var leftCorner = false
     private var bubbleAppearance = ClockAppearance(defaults: .standard)
+    var onClosePinned: ((String) -> Void)?
 
     var isVisible: Bool { window?.isVisible ?? false }
     var canClose: Bool { window?.ignoresMouseEvents == false }
@@ -190,13 +265,30 @@ final class QuotaAlertPresenter: NSObject {
 
     func show(_ alerts: [QuotaAlert], anchor: NSRect, screen: NSScreen?, left: Bool) {
         guard !alerts.isEmpty else { return }
+        let previous = pending
         for alert in alerts {
             if let index = pending.firstIndex(where: { $0.key == alert.key }) {
-                pending[index] = alert
+                if pending[index].pinned { pending[index].recovered = alert.recovered }
+                else { pending[index] = alert }
             } else {
                 pending.append(alert)
             }
         }
+        guard pending != previous else { return }
+        reposition(anchor: anchor, screen: screen, left: left)
+    }
+
+    func setPinned(_ alerts: [QuotaAlert], anchor: NSRect, screen: NSScreen?, left: Bool) {
+        let pinnedKeys = Set(alerts.map(\.key))
+        let recoveredKeys = Set(pending.filter(\.recovered).map(\.key))
+        let pinned = alerts.map { alert -> QuotaAlert in
+            var alert = alert
+            alert.recovered = !alert.exhausted && alert.remainingPercent != nil && recoveredKeys.contains(alert.key)
+            return alert
+        }
+        let updated = pinned + pending.filter { !$0.pinned && !pinnedKeys.contains($0.key) }
+        guard updated != pending else { return }
+        pending = updated
         reposition(anchor: anchor, screen: screen, left: left)
     }
 
@@ -208,7 +300,8 @@ final class QuotaAlertPresenter: NSObject {
     }
 
     private func render() {
-        guard !pending.isEmpty, let screen = anchorScreen else { return }
+        guard !pending.isEmpty else { dismiss(); return }
+        guard let screen = anchorScreen else { return }
         let layout = QuotaBubbleLayout(anchor: anchorFrame, visible: screen.visibleFrame, left: leftCorner, count: pending.count)
         let panel: QuotaAlertPanel
         if let existing = window {
@@ -257,8 +350,15 @@ final class QuotaAlertPresenter: NSObject {
 
     func dismiss(at index: Int) {
         guard pending.indices.contains(index) else { return }
-        pending.remove(at: index)
-        if pending.isEmpty { dismiss() } else { render() }
+        let closed = pending.remove(at: index)
+        render()
+        if closed.pinned { onClosePinned?(closed.key) }
+    }
+
+    func dismissAutomatic() {
+        guard pending.contains(where: { !$0.pinned }) else { return }
+        pending.removeAll { !$0.pinned }
+        render()
     }
 
     @objc func dismiss() {

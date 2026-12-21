@@ -69,9 +69,12 @@ final class QuotaSpeechBubbleView: NSView {
     private var plateColor = NSColor(calibratedWhite: 0.09, alpha: 0.4)
     private var lightText = true
     private var palette: ClockPalette { ClockPalette(light: lightText, base: plateColor.withAlphaComponent(1), plateAlpha: plateColor.alphaComponent) }
+    private var heading: String { alert.recovered && alert.usedPoints > 0 ? "已恢复 · " + alert.title : alert.title }
+    private var resetLine: String { alert.stale ? "旧数据 · " + alert.resetText : alert.resetText }
     var backgroundOpacity: CGFloat { fillColor.alphaComponent }
     private var effectiveOpacity: CGFloat { 1 - (1 - fillColor.alphaComponent) * (1 - plateColor.alphaComponent) }
     private var accent: NSColor {
+        if alert.stale { return palette.warn }
         if alert.recovered {
             return lightText ? NSColor(srgbRed: 0.55, green: 0.91, blue: 0.72, alpha: 1) : NSColor(srgbRed: 0.1, green: 0.48, blue: 0.3, alpha: 1)
         }
@@ -89,38 +92,42 @@ final class QuotaSpeechBubbleView: NSView {
         let body = bodyRect
         let x = body.minX + 10
         let right = body.maxX - 10
-        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "关闭这条额度提醒")
+        let closeLabel = alert.pinned ? "取消固定并关闭气泡" : "关闭这条额度提醒"
+        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: closeLabel)
         closeButton.imagePosition = .imageOnly
         closeButton.isBordered = false
-        closeButton.setAccessibilityLabel("关闭这条额度提醒")
+        closeButton.toolTip = closeLabel
+        closeButton.setAccessibilityLabel(closeLabel)
         closeButton.frame = NSRect(x: right - 14, y: body.maxY - 22, width: 18, height: 18)
         addSubview(closeButton)
-        nameField.stringValue = alert.title
+        nameField.stringValue = heading
         nameField.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         nameField.lineBreakMode = .byTruncatingMiddle
-        nameField.toolTip = alert.title + "\n" + alert.resetText
+        nameField.toolTip = heading + "\n" + alert.resetText
         nameField.frame = NSRect(x: x, y: body.maxY - 21, width: body.width - 44, height: 16)
         addSubview(nameField)
-        let current = alert.remainingPercent ?? (alert.exhausted ? 0 : 80)
         amountField.alignment = .right
         amountField.frame = NSRect(x: right - 88, y: body.minY + 17, width: 88, height: 23)
         addSubview(amountField)
         let change: String
-        if alert.recovered {
+        if alert.usedPoints > 0 {
+            change = String(format: "↓ %.1f 个百分点", alert.usedPoints)
+            deltaField.toolTip = "自上次展开额度以来累计使用 " + change.dropFirst(2)
+        } else if alert.recovered {
             change = "额度已恢复"
-        } else if alert.exhausted && (alert.previousRemaining ?? 0) == 0 {
+        } else if alert.exhausted {
             change = "等待额度恢复"
-        } else if let previous = alert.previousRemaining {
-            change = String(format: "↓ %.1f 个百分点", max(0, previous - current))
+        } else if alert.pinned {
+            change = "固定显示"
         } else { change = "额度变化" }
         deltaField.stringValue = change
         deltaField.font = NSFont.systemFont(ofSize: 10, weight: .medium)
         deltaField.frame = NSRect(x: x, y: body.minY + 20, width: body.width - 114, height: 16)
         addSubview(deltaField)
-        resetField.stringValue = alert.resetText
+        resetField.stringValue = resetLine
         resetField.font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
         resetField.lineBreakMode = .byTruncatingTail
-        resetField.toolTip = alert.resetText
+        resetField.toolTip = resetLine
         resetField.setAccessibilityLabel("额度重置时间")
         resetField.frame = NSRect(x: x, y: body.minY + 3, width: body.width - 20, height: 12)
         addSubview(resetField)
@@ -145,17 +152,18 @@ final class QuotaSpeechBubbleView: NSView {
             attributes[.font] = font
             field.attributedStringValue = NSAttributedString(string: text, attributes: attributes)
         }
-        styled(nameField, alert.title, nameField.font!, palette.tint(0.92), .byTruncatingMiddle)
+        styled(nameField, heading, nameField.font!, palette.tint(0.92), .byTruncatingMiddle)
         styled(deltaField, deltaField.stringValue, deltaField.font!, accent, .byTruncatingTail)
-        styled(resetField, alert.resetText, resetField.font!, palette.tint(0.68), .byTruncatingTail)
+        styled(resetField, resetLine, resetField.font!, palette.tint(0.68), .byTruncatingTail)
         closeButton.contentTintColor = palette.tint(lightText ? 0.6 : 0.5)
         // 修正：属性字符串会覆盖 alignment，需在段落样式中声明右对齐，百分比才会贴右侧。
-        let amountText = NSMutableAttributedString(string: alert.exhausted ? "已用完" : "剩余 ", attributes: palette.text(alert.exhausted ? 16 : 10, .medium, color: accent, align: .right))
-        if !alert.exhausted {
-            let current = alert.remainingPercent ?? 80
+        if !alert.exhausted, let current = alert.remainingPercent {
+            let amountText = NSMutableAttributedString(string: "剩余 ", attributes: palette.text(10, .medium, color: accent, align: .right))
             amountText.append(NSAttributedString(string: String(format: "%.0f%%", current), attributes: palette.text(19, .semibold, color: accent, align: .right, digits: true)))
+            amountField.attributedStringValue = amountText
+        } else {
+            amountField.attributedStringValue = NSAttributedString(string: alert.exhausted ? "已用完" : "暂未上报", attributes: palette.text(16, .medium, color: accent, align: .right))
         }
-        amountField.attributedStringValue = amountText
     }
 
     private var bodyRect: NSRect {

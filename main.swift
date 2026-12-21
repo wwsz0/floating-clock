@@ -11,6 +11,14 @@ func clockText(_ date: Date, seconds: Bool) -> String {
     return formatter.string(from: date)
 }
 
+func quotaElapsedText(_ interval: TimeInterval) -> String {
+    let elapsed = Int(max(0, interval))
+    let hours = elapsed / 3600
+    let minutes = elapsed / 60 % 60
+    if hours >= 24 { return String(format: "%d天 %02d:%02d", hours / 24, hours % 24, minutes) }
+    return String(format: "%02d:%02d:%02d", hours, minutes, elapsed % 60)
+}
+
 final class ClockView: NSView {
     weak var controller: ClockController?
     override var mouseDownCanMoveWindow: Bool { true }
@@ -157,13 +165,14 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusItem: NSStatusItem!
     var timer: Timer?
     var quotaTimer: Timer?
-    let quota = QuotaLoader()
+    lazy var quota = QuotaLoader(defaults: defaults)
     let quotaScroll = NSScrollView()
     let quotaContent = QuotaContentView()
     let systemMonitor = SystemMonitor()
     let systemView = SystemMonitorView(frame: .zero)
-    let systemButton = HUDButton(symbol: "waveform.path.ecg", title: "系统")
+    let systemButton = HUDButton(symbol: "chevron.down", title: "系统")
     let disclosureButton = HUDButton(symbol: "chevron.right", title: "展开额度")
+    let quotaElapsedLabel = NSTextField(labelWithString: "")
     let queryButton = HUDButton(symbol: "arrow.clockwise", title: "查询")
     let settingsButton = HUDButton(symbol: "gearshape", title: "")
     static let footerHeight: CGFloat = 44
@@ -171,6 +180,7 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var appearanceSettings = AppearanceSettings(controller: self)
     lazy var alertTracker = QuotaAlertTracker(defaults: defaults)
     let alertPresenter = QuotaAlertPresenter()
+    private var pinnedQuotaKeys: [String] { defaults.stringArray(forKey: "pinnedQuotaBubbleKeys") ?? [] }
     var alertsEnabled: Bool { !defaults.bool(forKey: "quotaAlertsDisabled") }
     var alertsOnLeft: Bool { defaults.bool(forKey: "quotaAlertsOnLeft") }
     var showQuota: Bool { !defaults.bool(forKey: "hideQuota") }
@@ -227,6 +237,10 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         quotaScroll.autohidesScrollers = true
         quotaScroll.documentView = quotaContent
         clockView.addSubview(quotaScroll)
+        quotaElapsedLabel.maximumNumberOfLines = 1
+        quotaElapsedLabel.toolTip = "距上次展开额度，与气泡累计用量从同一时间开始。"
+        quotaElapsedLabel.setAccessibilityLabel("距上次展开额度")
+        clockView.addSubview(quotaElapsedLabel)
         for button in [disclosureButton, systemButton, queryButton, settingsButton] {
             button.target = self
             clockView.addSubview(button)
@@ -240,6 +254,10 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsButton.toolTip = "外观与系统监控设置"
         settingsButton.setAccessibilityLabel("时钟设置")
         settingsButton.action = #selector(showAppearanceSettings)
+        alertPresenter.onClosePinned = { [weak self] key in
+            guard let self = self else { return }
+            self.setPinnedQuotaKeys(self.pinnedQuotaKeys.filter { $0 != key })
+        }
         applySettings()
         if defaults.object(forKey: "originX") != nil {
             let saved = NSPoint(x: defaults.double(forKey: "originX"), y: defaults.double(forKey: "originY"))
@@ -256,6 +274,7 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let ticker = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.clockView.setNeedsDisplay(NSRect(x: 0, y: self.clockView.bounds.height - self.clockHeight, width: self.clockView.bounds.width, height: self.clockHeight))
+            self.updateQuotaElapsed()
         }
         RunLoop.main.add(ticker, forMode: .common)
         timer = ticker
@@ -268,6 +287,7 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         quota.onSnapshot = { [weak self] source, response in
             guard let self = self else { return }
             let alerts = self.alertTracker.consume(response, source: source.path, title: source.title, notify: self.alertsEnabled && !self.showQuota, visibleAlerts: self.alertPresenter.visibleAlerts)
+            self.refreshPinnedQuotaBubbles()
             if !self.showQuota && self.alertsEnabled {
                 self.alertPresenter.show(alerts, anchor: self.panel.frame, screen: self.panel.screen, left: self.alertsOnLeft)
             }
@@ -319,21 +339,41 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(item("外观设置（透明度与颜色）", action: #selector(showAppearanceSettings)))
         menu.addItem(item("系统监控设置", action: #selector(showMonitorSettings)))
         menu.addItem(item(showSystemDetails ? "收起系统监控" : "展开系统监控", action: #selector(toggleSystem)))
+        let pinnedSettings = NSMenuItem(title: "外显额度气泡", action: nil, keyEquivalent: "")
+        let pinnedMenu = NSMenu()
+        let selected = Set(pinnedQuotaKeys)
+        let choices = alertTracker.pinnableAlerts(quota.sources)
+        for choice in choices {
+            let toggle = item(choice.title, action: #selector(togglePinnedQuota(_:)), checked: selected.contains(choice.key))
+            toggle.representedObject = choice.key
+            pinnedMenu.addItem(toggle)
+        }
+        if choices.isEmpty {
+            pinnedMenu.addItem(NSMenuItem(title: "暂无可选额度 · 请先查询", action: nil, keyEquivalent: ""))
+        }
+        if !selected.isEmpty {
+            pinnedMenu.addItem(.separator())
+            pinnedMenu.addItem(item("关闭全部外显气泡", action: #selector(clearPinnedQuotas)))
+        }
+        pinnedSettings.submenu = pinnedMenu
+        menu.addItem(pinnedSettings)
         let reminderSettings = NSMenuItem(title: "额度冒泡设置", action: nil, keyEquivalent: "")
         let reminderMenu = NSMenu()
         reminderMenu.addItem(item("仅收起时提醒", action: #selector(toggleAlerts), checked: alertsEnabled))
         reminderMenu.addItem(item("时钟左上角", action: #selector(setAlertCorner(_:)), checked: alertsOnLeft, tag: 1))
         reminderMenu.addItem(item("时钟右上角", action: #selector(setAlertCorner(_:)), checked: !alertsOnLeft, tag: 0))
         reminderMenu.addItem(.separator())
-        let persistenceHint = NSMenuItem(title: "冒泡常驻，单条关闭或展开后清除", action: nil, keyEquivalent: "")
+        let persistenceHint = NSMenuItem(title: "自动提醒可单条关闭，展开额度时清除", action: nil, keyEquivalent: "")
         reminderMenu.addItem(persistenceHint)
-        reminderMenu.addItem(item("清除全部冒泡", action: #selector(clearAlerts)))
+        reminderMenu.addItem(item("清除自动提醒", action: #selector(clearAlerts)))
         reminderMenu.addItem(item("测试提醒（需先收起额度）", action: #selector(testAlert)))
         reminderSettings.submenu = reminderMenu
         menu.addItem(reminderSettings)
         menu.addItem(item(showQuota ? "收起全部额度" : "展开全部额度", action: #selector(toggleQuota)))
         menu.addItem(item("立即刷新额度与系统数据", action: #selector(refreshQuota)))
         menu.addItem(item("打开额度网页", action: #selector(openQuota)))
+        menu.addItem(item("连接 Claude Agent 额度…", action: #selector(connectClaudeAgentQuota)))
+        if quota.claudeAgent.isEnabled { menu.addItem(item("暂停 Claude Agent 额度读取", action: #selector(disableClaudeAgentQuota))) }
         for (title, size) in [("小号", 26), ("中号", 36), ("大号", 52)] {
             menu.addItem(item(title, action: #selector(setSize(_:)), checked: Int(fontSize) == size, tag: size))
         }
@@ -345,9 +385,32 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func refreshMenu() { statusItem?.menu = makeMenu() }
 
+    private func refreshPinnedQuotaBubbles() {
+        let keys = pinnedQuotaKeys
+        let choices = keys.isEmpty ? [] : alertTracker.pinnableAlerts(quota.sources)
+        let byKey = Dictionary(uniqueKeysWithValues: choices.map { ($0.key, $0) })
+        alertPresenter.setPinned(keys.compactMap { byKey[$0] }, anchor: panel.frame, screen: panel.screen, left: alertsOnLeft)
+    }
+
+    private func setPinnedQuotaKeys(_ keys: [String]) {
+        defaults.set(keys, forKey: "pinnedQuotaBubbleKeys")
+        refreshPinnedQuotaBubbles()
+        refreshMenu()
+    }
+
+    @objc private func togglePinnedQuota(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        var keys = pinnedQuotaKeys
+        if let index = keys.firstIndex(of: key) { keys.remove(at: index) }
+        else { keys.append(key) }
+        setPinnedQuotaKeys(keys)
+    }
+
+    @objc private func clearPinnedQuotas() { setPinnedQuotaKeys([]) }
+
     func applySettings() {
         if !isUITest { systemMonitor.configure(monitorConfiguration) }
-        if showQuota || !alertsEnabled { alertPresenter.dismiss() }
+        if showQuota || !alertsEnabled { alertPresenter.dismissAutomatic() }
         let width = max(320, ceil(fontSize * (showSeconds ? 5.25 : 3.5) + 36))
         let footer = Self.footerHeight
         let quotaHeight = dashboardHeight
@@ -360,16 +423,20 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         disclosureButton.symbol = showQuota ? "chevron.down" : "chevron.right"
         disclosureButton.title = "额度"
         disclosureButton.setAccessibilityLabel(showQuota ? "收起全部额度" : "展开全部额度")
+        // “额度”与“系统”使用同一种展开箭头：向下＝已展开，向右＝收起（系统收起后保留一行摘要）。
+        systemButton.symbol = showSystemDetails ? "chevron.down" : "chevron.right"
         systemButton.setAccessibilityLabel(showSystemDetails ? "收起系统监控" : "展开系统监控")
         let loading = quota.sources.contains { $0.loading }
         queryButton.isEnabled = !loading
-        queryButton.title = loading ? "查询中…" : "查询"
+        queryButton.title = loading ? "查询中" : "查询"
         let row: CGFloat = 26
         settingsButton.frame = NSRect(x: width - 10 - row, y: 10, width: row, height: row)
         let queryWidth = queryButton.fittingWidth
         queryButton.frame = NSRect(x: settingsButton.frame.minX - 6 - queryWidth, y: 10, width: queryWidth, height: row)
         disclosureButton.frame = NSRect(x: 10, y: 10, width: disclosureButton.fittingWidth, height: row)
         systemButton.frame = NSRect(x: disclosureButton.frame.maxX + 6, y: 10, width: systemButton.fittingWidth, height: row)
+        let elapsedLeft = systemButton.frame.maxX + 3
+        quotaElapsedLabel.frame = NSRect(x: elapsedLeft, y: 15, width: max(0, queryButton.frame.minX - 3 - elapsedLeft), height: 16)
         // 滚动区与内容等高，不再因 6pt 差值常驻滚动条；仅在超出屏幕时滚动。
         quotaScroll.frame = NSRect(x: 0, y: footer, width: width, height: max(0, size.height - clockHeight - footer))
         let previousHeight = quotaContent.frame.height
@@ -385,6 +452,7 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.ignoresMouseEvents = locked
         refreshAppearance()
         keepVisible()
+        refreshPinnedQuotaBubbles()
         refreshMenu()
     }
 
@@ -395,10 +463,18 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func refreshAppearance() {
         let palette = appearance.palette
         for button in [disclosureButton, systemButton, queryButton, settingsButton] { button.palette = palette }
+        updateQuotaElapsed(palette: palette)
         clockView.needsDisplay = true
         quotaContent.needsDisplay = true
         systemView.needsDisplay = true
         alertPresenter.updateAppearance(appearance)
+    }
+
+    func updateQuotaElapsed(now: Date = Date(), palette: ClockPalette? = nil) {
+        let text = quotaElapsedText(now.timeIntervalSince(alertTracker.sessionStartedAt))
+        guard palette != nil || quotaElapsedLabel.stringValue != text else { return }
+        let style = palette ?? appearance.palette
+        quotaElapsedLabel.attributedStringValue = NSAttributedString(string: text, attributes: style.text(10, .medium, color: style.secondary, align: .center, digits: true))
     }
 
     @objc func toggleLock() { defaults.set(!locked, forKey: "locked"); applySettings() }
@@ -406,11 +482,13 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleDate() { defaults.set(showDate, forKey: "hideDate"); applySettings() }
     @objc func toggleQuota() {
         let wasExpanded = showQuota
-        if wasExpanded { alertTracker.captureDisplayBaselines(quota.sources) }
+        if !wasExpanded { alertTracker.startUsageSession(quota.sources) }
         defaults.set(wasExpanded, forKey: "hideQuota")
         applySettings()
     }
     @objc func refreshQuota() { quota.refresh(userTriggered: true); systemMonitor.refresh(forceCapacity: true) }
+    @objc func connectClaudeAgentQuota() { quota.claudeAgent.connect() }
+    @objc func disableClaudeAgentQuota() { quota.claudeAgent.disable() }
     @objc func toggleSystem() {
         if monitorConfiguration.enabled.isEmpty { showMonitorSettings(); return }
         defaults.set(showSystemDetails, forKey: "monitorCollapsed")
@@ -437,10 +515,10 @@ final class ClockController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alertPresenter.reposition(anchor: panel.frame, screen: panel.screen, left: alertsOnLeft)
         refreshMenu()
     }
-    @objc func clearAlerts() { alertPresenter.dismiss() }
+    @objc func clearAlerts() { alertPresenter.dismissAutomatic() }
     @objc func testAlert() {
         guard !showQuota && alertsEnabled else { return }
-        alertPresenter.show([QuotaAlert(key: "test", title: "本机 · 示例账户 · 周额度", detail: "测试提醒 · 实际额度未改变", exhausted: false, previousRemaining: 90, remainingPercent: 80, resetAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)))], anchor: panel.frame, screen: panel.screen, left: alertsOnLeft)
+        alertPresenter.show([QuotaAlert(key: "test", title: "本机 · 示例账户 · 周额度", detail: "测试提醒 · 实际额度未改变", exhausted: false, usedPoints: 10, remainingPercent: 80, resetAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)))], anchor: panel.frame, screen: panel.screen, left: alertsOnLeft)
     }
     @objc func resetPosition() {
         guard let screen = NSScreen.screens.first else { return }
@@ -479,13 +557,14 @@ if CommandLine.arguments.contains("--self-test") {
     print("PASS: appearance defaults, transparency bounds, alpha conversion and color persistence")
     runQuotaAlertTests()
     runQuotaFreshnessTests()
+    runClaudeAgentQuotaTests()
     runSystemMonitorTests()
     for path in CommandLine.arguments.dropFirst(2) {
         let response = try JSONDecoder().decode(QuotaResponse.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
         let source = QuotaSource(path: "test", title: "测试")
         source.response = response
         precondition(!source.lines.isEmpty)
-        precondition(source.lines.filter { $0.remaining != nil }.count == response.accounts.filter { ["ok", "stale"].contains($0.status) }.flatMap { $0.windows ?? [] }.count)
+        precondition(source.lines.filter { $0.remaining != nil }.count == response.accounts.filter { ["ok", "stale"].contains($0.status) }.flatMap { $0.windows ?? [] }.filter { $0.remaining != nil }.count)
         precondition(source.lines.filter { $0.accountStart }.count == response.accounts.count)
         precondition(source.lines.filter { $0.accountEnd }.count == response.accounts.count)
         source.failed = true

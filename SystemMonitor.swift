@@ -10,7 +10,7 @@ enum MonitorMetric: String, CaseIterable {
     var title: String {
         switch self {
         case .cpu: return "CPU 占用"
-        case .memory: return "内存占用"
+        case .memory: return "内存压力"
         case .network: return "网络上下行"
         case .disk: return "磁盘空间与读写"
         }
@@ -18,9 +18,11 @@ enum MonitorMetric: String, CaseIterable {
 }
 
 struct MonitorConfiguration: Equatable {
+    static let capacityVolumesKey = "monitorCapacityVolumes"
+
     var enabled: Set<MonitorMetric> = Set(MonitorMetric.allCases)
     var interval: TimeInterval = 2
-    var volumeID = "system"
+    var capacityVolumeIDs: Set<String> = []
     var interface = ""
 
     init() {}
@@ -29,15 +31,35 @@ struct MonitorConfiguration: Equatable {
         enabled = Set(MonitorMetric.allCases.filter { !defaults.bool(forKey: "monitorDisabled_" + $0.rawValue) })
         let stored = defaults.double(forKey: "monitorInterval")
         interval = [1.0, 2.0, 5.0].contains(stored) ? stored : 2
-        volumeID = defaults.string(forKey: "monitorVolume") ?? "system"
+        capacityVolumeIDs = Set(defaults.stringArray(forKey: Self.capacityVolumesKey) ?? [])
         interface = defaults.string(forKey: "monitorInterface") ?? ""
+    }
+
+    func capacityVolumes(from volumes: [MonitorVolume]) -> [MonitorVolume] {
+        volumes.filter { $0.id == "system" || ($0.canSelectCapacity && capacityVolumeIDs.contains($0.capacityID)) }
     }
 }
 
 struct MonitorVolume: Equatable {
+    static let system: MonitorVolume = {
+        let dataPath = "/System/Volumes/Data"
+        let path = FileManager.default.fileExists(atPath: dataPath) ? dataPath : "/"
+        return MonitorVolume(id: "system", title: "系统盘", url: URL(fileURLWithPath: path, isDirectory: true))
+    }()
+
     let id: String
     let title: String
     let url: URL
+    var uuid: String? = nil
+    var isReadOnly = false
+
+    var capacityID: String { uuid.map { "uuid:" + $0.lowercased() } ?? id }
+    var canSelectCapacity: Bool { id != "system" && !isReadOnly }
+}
+
+struct MonitorVolumeSpace {
+    let volume: MonitorVolume
+    let capacity: MonitorCapacity?
 }
 
 struct MonitorCapacity {
@@ -45,12 +67,26 @@ struct MonitorCapacity {
     let free: Int64
     let available: Int64?
     var purgeable: Int64? { available.map { $0 - free } }
+    var availablePercent: Double? { available.map { Double($0) / Double(total) * 100 } }
+    var freePercent: Double { Double(free) / Double(total) * 100 }
 
     init?(total: Int64, free: Int64, important: Int64?) {
         guard total > 0, free >= 0, free <= total else { return nil }
         self.total = total
         self.free = free
         available = important.flatMap { $0 >= free && $0 <= total ? $0 : nil }
+    }
+}
+
+enum MonitorMemoryPressure: Int32 {
+    case normal = 1, warning = 2, critical = 4
+
+    var title: String {
+        switch self {
+        case .normal: return "正常"
+        case .warning: return "偏高"
+        case .critical: return "严重"
+        }
     }
 }
 
@@ -78,15 +114,45 @@ struct MonitorSnapshot {
     var cpu: Double?
     var memoryUsed: UInt64?
     var memoryTotal: UInt64 = ProcessInfo.processInfo.physicalMemory
-    var memoryPercent: Double? { memoryUsed.map { min(100, Double($0) / Double(max(1, memoryTotal)) * 100) } }
+    var memoryPressure: MonitorMemoryPressure?
+    var memoryAvailablePercent: Int32?
+    var memoryPressurePercent: Double? {
+        guard let available = memoryAvailablePercent, (0...100).contains(available) else { return nil }
+        return Double(100 - available)
+    }
     var network: MonitorRates?
     var networkName = "未连接"
     var networkConnected = false
-    var disk: MonitorRates?
-    var diskName = "系统盘"
-    var diskMounted = true
-    var capacity: MonitorCapacity?
+    var diskSpaces = [MonitorVolumeSpace(volume: .system, capacity: nil)]
+    var diskRates: [String: MonitorRates] = [:]
+    var systemCapacity: MonitorCapacity? { diskSpaces.first { $0.volume.id == "system" }?.capacity }
     var sampled = false
+
+    func summaryEntries(enabled: Set<MonitorMetric>) -> [(metric: MonitorMetric, text: String)] {
+        var entries: [(metric: MonitorMetric, text: String)] = []
+        if enabled.contains(.cpu) { entries.append((.cpu, "CPU " + (cpu.map { String(format: "%.0f%%", $0) } ?? "—"))) }
+        if enabled.contains(.memory) { entries.append((.memory, "压力" + (memoryPressurePercent.map { String(format: "≈%.0f%%", $0) } ?? "—"))) }
+        if enabled.contains(.network) {
+            entries.append((.network, "↓" + (network.map { monitorSize($0.read, compact: true) } ?? "—")))
+            entries.append((.network, "↑" + (network.map { monitorSize($0.write, compact: true) } ?? "—")))
+        }
+        if enabled.contains(.disk) {
+            entries.append((.disk, "盘余" + (systemCapacity?.availablePercent.map { String(format: "≈%.0f%%", $0) } ?? "—")))
+        }
+        return entries
+    }
+}
+
+struct MonitorTrendSample {
+    let cpu: Double?
+    let memoryPressurePercent: Double?
+    let network: MonitorRates?
+
+    init(_ snapshot: MonitorSnapshot) {
+        cpu = snapshot.cpu
+        memoryPressurePercent = snapshot.memoryPressurePercent
+        network = snapshot.network
+    }
 }
 
 func monitorSize(_ bytes: Double, rate: Bool = false, compact: Bool = false) -> String {
@@ -100,22 +166,20 @@ func monitorSize(_ bytes: Double, rate: Bool = false, compact: Bool = false) -> 
     return number + (compact ? "" : " ") + units[unit] + (rate && !compact ? "/s" : "")
 }
 
-func monitorGB(_ bytes: Int64) -> String { String(format: "%.2f GB", Double(bytes) / 1_000_000_000) }
+func monitorCapacitySize(_ bytes: Int64) -> String {
+    if bytes >= 1_000_000_000_000 { return String(format: "%.2f TB", Double(bytes) / 1_000_000_000_000) }
+    return String(format: "%.2f GB", Double(bytes) / 1_000_000_000)
+}
 
 final class MonitorDiskReader {
-    private var service: io_registry_entry_t = 0
-    private var registryID: UInt64 = 0
-    private var previous: MonitorCounters?
+    private var services: [UInt64: io_registry_entry_t] = [:]
+    private var volumeServices: [String: UInt64] = [:]
+    private var previous: [UInt64: MonitorCounters] = [:]
     private let session = DASessionCreate(kCFAllocatorDefault)
 
-    deinit { if service != 0 { IOObjectRelease(service) } }
+    deinit { reset() }
 
-    func reset() {
-        if service != 0 { IOObjectRelease(service) }
-        service = 0
-        registryID = 0
-        previous = nil
-    }
+    func reset() { bind(volumes: []) }
 
     private func statistics(_ entry: io_registry_entry_t) -> (UInt64, UInt64)? {
         guard let values = IORegistryEntryCreateCFProperty(entry, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
@@ -124,37 +188,53 @@ final class MonitorDiskReader {
         return (read.uint64Value, write.uint64Value)
     }
 
-    func bind(volume: MonitorVolume?) {
-        guard let volume = volume, let session = session,
-              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, volume.url as CFURL) else { reset(); return }
+    private func resolveDriver(for volume: MonitorVolume) -> (id: UInt64, service: io_registry_entry_t)? {
+        guard let session = session,
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, volume.url as CFURL) else { return nil }
         let media = DADiskCopyIOMedia(disk)
-        guard media != 0 else { reset(); return }
+        guard media != 0 else { return nil }
         defer { IOObjectRelease(media) }
         var iterator: io_iterator_t = 0
-        guard IORegistryEntryCreateIterator(media, kIOServicePlane, IOOptionBits(kIORegistryIterateParents | kIORegistryIterateRecursively), &iterator) == KERN_SUCCESS else { reset(); return }
+        guard IORegistryEntryCreateIterator(media, kIOServicePlane, IOOptionBits(kIORegistryIterateParents | kIORegistryIterateRecursively), &iterator) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
         var candidate = IOIteratorNext(iterator)
         while candidate != 0 {
-            if statistics(candidate) != nil {
-                var identifier: UInt64 = 0
-                IORegistryEntryGetRegistryEntryID(candidate, &identifier)
-                if service != 0 && identifier == registryID { IOObjectRelease(candidate); return }
-                reset()
-                service = candidate
-                registryID = identifier
-                return
+            var identifier: UInt64 = 0
+            if statistics(candidate) != nil, IORegistryEntryGetRegistryEntryID(candidate, &identifier) == KERN_SUCCESS {
+                return (identifier, candidate)
             }
             IOObjectRelease(candidate)
             candidate = IOIteratorNext(iterator)
         }
-        reset()
+        return nil
     }
 
-    func sample(at time: TimeInterval) -> MonitorRates? {
-        guard service != 0, let values = statistics(service) else { previous = nil; return nil }
-        let current = MonitorCounters(identity: String(registryID), time: time, read: values.0, write: values.1)
-        defer { previous = current }
-        return current.rates(since: previous)
+    func bind(volumes: [MonitorVolume]) {
+        var nextServices: [UInt64: io_registry_entry_t] = [:]
+        var nextBindings: [String: UInt64] = [:]
+        for volume in volumes {
+            guard let driver = resolveDriver(for: volume) else { continue }
+            if nextServices[driver.id] == nil { nextServices[driver.id] = driver.service }
+            else { IOObjectRelease(driver.service) }
+            nextBindings[volume.id] = driver.id
+        }
+        for service in services.values { IOObjectRelease(service) }
+        services = nextServices
+        volumeServices = nextBindings
+        previous = previous.filter { nextServices[$0.key] != nil }
+    }
+
+    func sample(at time: TimeInterval) -> [String: MonitorRates] {
+        var driverRates: [UInt64: MonitorRates] = [:]
+        for (identifier, service) in services {
+            guard let values = statistics(service) else { previous[identifier] = nil; continue }
+            let current = MonitorCounters(identity: String(identifier), time: time, read: values.0, write: values.1)
+            driverRates[identifier] = current.rates(since: previous[identifier])
+            previous[identifier] = current
+        }
+        return volumeServices.reduce(into: [:]) { rates, binding in
+            rates[binding.key] = driverRates[binding.value]
+        }
     }
 }
 
@@ -162,26 +242,24 @@ final class SystemSampler {
     private var previousCPU: (ticks: [UInt32], time: TimeInterval)?
     private var previousNetwork: MonitorCounters?
     private let diskReader = MonitorDiskReader()
-    private var selectedVolume = ""
+    private var selectedCapacityVolumes: Set<String> = []
     private var capacityTime: TimeInterval?
-    private var cachedCapacity: MonitorCapacity?
-    private var volume: MonitorVolume?
+    private var cachedSpaces: [MonitorVolumeSpace] = []
     private var cachedInterfaces: [(id: String, title: String)] = []
     private var interfaceTime: TimeInterval?
     private let store = SCDynamicStoreCreate(kCFAllocatorDefault, "FloatingClock" as CFString, nil, nil)
 
     static func volumes() -> [MonitorVolume] {
         let manager = FileManager.default
-        let dataPath = "/System/Volumes/Data"
-        let systemURL = URL(fileURLWithPath: manager.fileExists(atPath: dataPath) ? dataPath : "/", isDirectory: true)
-        var result = [MonitorVolume(id: "system", title: "系统盘", url: systemURL)]
-        let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeIsLocalKey, .volumeIsBrowsableKey]
+        var result: [MonitorVolume] = []
+        let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeIsLocalKey, .volumeIsBrowsableKey, .volumeUUIDStringKey, .volumeIsReadOnlyKey]
         for url in manager.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? [] {
             guard url.path.hasPrefix("/Volumes/"), let values = try? url.resourceValues(forKeys: keys),
                   values.volumeIsLocal == true, values.volumeIsBrowsable != false else { continue }
-            result.append(MonitorVolume(id: url.path, title: values.volumeName ?? url.lastPathComponent, url: url))
+            result.append(MonitorVolume(id: url.path, title: values.volumeName ?? url.lastPathComponent, url: url,
+                                        uuid: values.volumeUUIDString, isReadOnly: values.volumeIsReadOnly == true))
         }
-        return [result[0]] + result.dropFirst().sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        return [.system] + result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
     static func interfaces() -> [(id: String, title: String)] {
@@ -219,6 +297,22 @@ final class SystemSampler {
         return min(100, max(0, Double(total - deltas[2]) / Double(total) * 100))
     }
 
+    private func memoryPressure() -> MonitorMemoryPressure? {
+        var level: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0,
+              size == MemoryLayout<Int32>.size else { return nil }
+        return MonitorMemoryPressure(rawValue: level)
+    }
+
+    private func memoryAvailablePercent() -> Int32? {
+        var available: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_level", &available, &size, nil, 0) == 0,
+              size == MemoryLayout<Int32>.size, (0...100).contains(available) else { return nil }
+        return available
+    }
+
     private func memory() -> UInt64? {
         var statistics = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
@@ -229,7 +323,9 @@ final class SystemSampler {
         var pageSize: vm_size_t = 0
         guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS else { return nil }
         let application = UInt64(statistics.internal_page_count) > UInt64(statistics.purgeable_count) ? UInt64(statistics.internal_page_count) - UInt64(statistics.purgeable_count) : 0
-        let used = (application + UInt64(statistics.wire_count) + UInt64(statistics.compressor_page_count)) * UInt64(pageSize)
+        let wired = UInt64(statistics.wire_count) * UInt64(pageSize)
+        let compressed = UInt64(statistics.compressor_page_count) * UInt64(pageSize)
+        let used = application * UInt64(pageSize) + wired + compressed
         return min(ProcessInfo.processInfo.physicalMemory, used)
     }
 
@@ -278,8 +374,9 @@ final class SystemSampler {
     }
 
     private func capacity(for url: URL) -> MonitorCapacity? {
+        let volumeURL = URL(fileURLWithPath: url.path, isDirectory: true)
         let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
-        let values = (try? url.resourceValues(forKeys: keys)) ?? (try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]))
+        let values = (try? volumeURL.resourceValues(forKeys: keys)) ?? (try? volumeURL.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]))
         guard let total = values?.volumeTotalCapacity, let free = values?.volumeAvailableCapacity else { return nil }
         return MonitorCapacity(total: Int64(total), free: Int64(free), important: values?.volumeAvailableCapacityForImportantUsage)
     }
@@ -289,7 +386,11 @@ final class SystemSampler {
         var snapshot = MonitorSnapshot()
         snapshot.sampled = true
         if configuration.enabled.contains(.cpu) { snapshot.cpu = cpu(at: time) } else { previousCPU = nil }
-        if configuration.enabled.contains(.memory) { snapshot.memoryUsed = memory() }
+        if configuration.enabled.contains(.memory) {
+            snapshot.memoryPressure = memoryPressure()
+            snapshot.memoryAvailablePercent = memoryAvailablePercent()
+            snapshot.memoryUsed = memory()
+        }
         if configuration.enabled.contains(.network) {
             if forceCapacity || interfaceTime == nil || time - (interfaceTime ?? 0) >= 60 {
                 cachedInterfaces = Self.interfaces()
@@ -305,18 +406,16 @@ final class SystemSampler {
             } else { previousNetwork = nil }
         } else { previousNetwork = nil }
         if configuration.enabled.contains(.disk) {
-            if forceCapacity || selectedVolume != configuration.volumeID || capacityTime == nil || time - (capacityTime ?? 0) >= 60 {
-                selectedVolume = configuration.volumeID
-                volume = Self.volumes().first { $0.id == configuration.volumeID }
-                cachedCapacity = volume.flatMap { capacity(for: $0.url) }
+            if forceCapacity || selectedCapacityVolumes != configuration.capacityVolumeIDs || capacityTime == nil || time - (capacityTime ?? 0) >= 60 {
+                selectedCapacityVolumes = configuration.capacityVolumeIDs
+                let volumes = configuration.capacityVolumes(from: Self.volumes())
+                cachedSpaces = volumes.map { MonitorVolumeSpace(volume: $0, capacity: capacity(for: $0.url)) }
                 capacityTime = time
-                diskReader.bind(volume: volume)
+                diskReader.bind(volumes: volumes)
             }
-            snapshot.diskMounted = volume != nil
-            snapshot.diskName = volume?.title ?? "所选磁盘"
-            snapshot.capacity = cachedCapacity
-            snapshot.disk = diskReader.sample(at: time)
-        } else { diskReader.reset(); capacityTime = nil }
+            snapshot.diskSpaces = cachedSpaces
+            snapshot.diskRates = diskReader.sample(at: ProcessInfo.processInfo.systemUptime)
+        } else { diskReader.reset(); capacityTime = nil; snapshot.diskSpaces = [] }
         return snapshot
     }
 }
@@ -331,11 +430,21 @@ final class SystemMonitor {
     private var suspended = false
     private(set) var configuration = MonitorConfiguration()
     private(set) var snapshot = MonitorSnapshot()
+    /// 最近若干次采样，仅供界面绘制趋势线；更换配置或休眠后清空。
+    static let historyLimit = 60
+    private(set) var history: [MonitorTrendSample] = []
     var onChange: (() -> Void)?
+
+    private func record(_ value: MonitorSnapshot) {
+        snapshot = value
+        history.append(MonitorTrendSample(value))
+        if history.count > Self.historyLimit { history.removeFirst(history.count - Self.historyLimit) }
+    }
 
     func configure(_ value: MonitorConfiguration) {
         guard value != configuration || (timer == nil && !value.enabled.isEmpty && !suspended) else { return }
         configuration = value
+        history.removeAll()
         pendingCapacity = false
         generation += 1
         timer?.cancel()
@@ -361,7 +470,7 @@ final class SystemMonitor {
             DispatchQueue.main.async {
                 self.inFlight = false
                 guard token == self.generation else { self.refresh(forceCapacity: true); return }
-                self.snapshot = result
+                self.record(result)
                 self.onChange?()
                 if self.pendingCapacity {
                     self.pendingCapacity = false
@@ -373,12 +482,13 @@ final class SystemMonitor {
 
     func useTestSnapshot(_ value: MonitorSnapshot) {
         precondition(CommandLine.arguments.contains("--monitor-ui-self-test"))
-        snapshot = value
+        record(value)
     }
 
     func setSuspended(_ value: Bool) {
         suspended = value
         pendingCapacity = false
+        history.removeAll()
         generation += 1
         timer?.cancel()
         timer = nil

@@ -36,11 +36,14 @@ struct QuotaAccount: Decodable {
 struct QuotaWindow: Decodable {
     let group: String?
     let label: String
-    let remaining_percent: Double
+    let remaining_percent: Double?
     let reset_at: String?
     var window_seconds: Double? = nil
 
-    var remaining: Double { remaining_percent.isFinite ? min(100, max(0, remaining_percent)) : 0 }
+    var remaining: Double? {
+        guard let percent = remaining_percent, percent.isFinite else { return nil }
+        return min(100, max(0, percent))
+    }
 }
 
 struct QuotaLine {
@@ -63,26 +66,30 @@ struct QuotaLine {
 final class QuotaSource {
     let path: String
     let title: String
+    let updateVerb: String
     var response: QuotaResponse?
     var loading = false
     var failed = false
+    var statusMessage: String?
 
-    init(path: String, title: String) {
+    init(path: String, title: String, updateVerb: String = "更新") {
         self.path = path
         self.title = title
+        self.updateVerb = updateVerb
     }
 
     var lines: [QuotaLine] {
         var result = [QuotaLine(title: title, detail: loading ? "刷新中…" : failed ? "连接失败 · 稍后重试" : "", remaining: nil, heading: true, warning: failed && !loading)]
         guard let response = response else {
-            result.append(QuotaLine(title: failed ? "额度服务暂不可用" : "正在读取额度…", detail: "", remaining: nil, heading: false))
+            result.append(QuotaLine(title: statusMessage ?? (failed ? "额度服务暂不可用" : "正在读取额度…"), detail: "", remaining: nil, heading: false))
             return result
         }
-        if !loading && !failed {
-            result[0] = QuotaLine(title: title, detail: "更新 " + shortTime(response.updated_at, date: false), remaining: nil, heading: true)
+        if !loading && !failed && statusMessage == nil {
+            result[0] = QuotaLine(title: title, detail: updateVerb + " " + shortTime(response.updated_at, date: false), remaining: nil, heading: true)
         }
-        if failed {
-            result.append(QuotaLine(title: "以下为上次数据 · 更新 " + shortTime(response.updated_at, date: true), detail: "", remaining: nil, heading: false))
+        if failed || statusMessage != nil {
+            if let message = statusMessage { result.append(QuotaLine(title: message, detail: "", remaining: nil, heading: false, warning: failed)) }
+            result.append(QuotaLine(title: "以下为上次数据 · " + updateVerb + " " + shortTime(response.updated_at, date: true), detail: "", remaining: nil, heading: false))
         }
         if response.accounts.isEmpty {
             result.append(QuotaLine(title: "未发现已接入账号", detail: "", remaining: nil, heading: false))
@@ -102,7 +109,10 @@ final class QuotaSource {
                     lastGroup = group
                 }
                 let reset = window.reset_at.map { "重置 " + shortTime($0, date: true) } ?? "未提供重置时间"
-                result.append(QuotaLine(title: window.label, detail: reset, remaining: window.remaining, heading: false, warning: account.provider == "decodo" && account.isDataStale()))
+                let remaining = window.remaining
+                let detail = remaining == nil ? (window.reset_at == nil ? "暂未上报" : "暂未上报 · " + reset) : reset
+                let warning = account.status == "stale" || (account.provider == "decodo" && account.isDataStale())
+                result.append(QuotaLine(title: window.label, detail: detail, remaining: remaining, heading: false, warning: warning))
             }
             if account.windows?.isEmpty != false {
                 result.append(QuotaLine(title: "提供方未返回额度窗口", detail: "", remaining: nil, heading: false))
@@ -132,7 +142,9 @@ func shortTime(_ value: String, date: Bool) -> String {
 }
 
 final class QuotaLoader {
-    let sources = [QuotaSource(path: "local", title: "本机"), QuotaSource(path: "remote", title: "远端")]
+    let serviceSources = [QuotaSource(path: "local", title: "本机"), QuotaSource(path: "remote", title: "远端")]
+    let claudeAgent: ClaudeAgentQuotaReader
+    var sources: [QuotaSource] { serviceSources + [claudeAgent.source] }
     let baseURL = URL(string: "http://127.0.0.1:8318")!
     let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -146,8 +158,14 @@ final class QuotaLoader {
     var onSnapshot: ((QuotaSource, QuotaResponse) -> Void)?
     var lines: [QuotaLine] { sources.flatMap { $0.lines } }
 
+    init(defaults: UserDefaults) {
+        claudeAgent = ClaudeAgentQuotaReader(defaults: defaults)
+        claudeAgent.onChange = { [weak self] in self?.onChange?() }
+        claudeAgent.onSnapshot = { [weak self] source, response in self?.onSnapshot?(source, response) }
+    }
+
     func refresh(userTriggered: Bool = false) {
-        for source in sources where !source.loading {
+        for source in serviceSources where !source.loading {
             source.loading = true
             let query = (userTriggered && source.path == "local") ? "?refresh_decodo=1" : ""
             let urlString = baseURL.appendingPathComponent(source.path + "/quota.json").absoluteString + query
@@ -169,6 +187,7 @@ final class QuotaLoader {
                 }
             }.resume()
         }
+        claudeAgent.refresh(userTriggered: userTriggered)
         onChange?()
     }
 }
